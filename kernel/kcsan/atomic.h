@@ -14,7 +14,7 @@
 static bool kcsan_is_atomic_special(const volatile void *ptr)
 {
 	/* volatile globals that have been observed in data races. */
-	return ptr == &jiffies || ptr == &current->state;
+	return ptr == &jiffies || ptr == &current->__state;
 }
 
 #endif /* _KERNEL_KCSAN_ATOMIC_H */

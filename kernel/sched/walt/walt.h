@@ -61,7 +61,7 @@ walt_dec_cumulative_runnable_avg(struct rq *rq, struct task_struct *p)
 	 * is migrating or dequeuing in RUNNING state to change the
 	 * prio/cgroup/class.
 	 */
-	if (task_on_rq_migrating(p) || p->state == TASK_RUNNING)
+	if (task_on_rq_migrating(p) || READ_ONCE(p->__state) == TASK_RUNNING)
 		walt_fixup_cum_window_demand(rq, -(s64)p->wts.demand_scaled);
 }
 

@@ -1055,11 +1055,14 @@ update_stats_dequeue(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 
 	if ((flags & DEQUEUE_SLEEP) && entity_is_task(se)) {
 		struct task_struct *tsk = task_of(se);
+		unsigned int state;
 
-		if (tsk->state & TASK_INTERRUPTIBLE)
+		/* XXX racy against TTWU */
+		state = READ_ONCE(tsk->__state);
+		if (state & TASK_INTERRUPTIBLE)
 			__schedstat_set(se->statistics.sleep_start,
 				      rq_clock(rq_of(cfs_rq)));
-		if (tsk->state & TASK_UNINTERRUPTIBLE)
+		if (state & TASK_UNINTERRUPTIBLE)
 			__schedstat_set(se->statistics.block_start,
 				      rq_clock(rq_of(cfs_rq)));
 	}
@@ -6507,7 +6510,7 @@ static unsigned long cpu_util_without(int cpu, struct task_struct *p)
 	 * utilization from cpu utilization. Instead just use
 	 * cpu_util for this case.
 	 */
-	if (likely(p->state == TASK_WAKING))
+	if (likely(READ_ONCE(p->__state) == TASK_WAKING))
 		return cpu_util(cpu);
 #endif
 
@@ -6715,7 +6718,7 @@ static void walt_find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 		most_spare_wake_cap = LONG_MIN;
 	}
 
-	if (p->state == TASK_RUNNING)
+	if (READ_ONCE(p->__state) == TASK_RUNNING)
 		most_spare_wake_cap = ULONG_MAX;
 
 	/* fast path for prev_cpu */
@@ -6852,7 +6855,7 @@ static void walt_find_best_target(struct sched_domain *sd, cpumask_t *cpus,
 			/*
 			 * Consider only idle CPUs for active migration.
 			 */
-			if (p->state == TASK_RUNNING)
+			if (READ_ONCE(p->__state) == TASK_RUNNING)
 				continue;
 
 			/*
@@ -6921,7 +6924,7 @@ out:
 	trace_sched_find_best_target(p, min_util, start_cpu,
 			     best_idle_cpu, most_spare_cap_cpu,
 			     target_cpu, order_index, end_index,
-			     fbt_env->skip_cpu, p->state == TASK_RUNNING);
+			     fbt_env->skip_cpu, READ_ONCE(p->__state) == TASK_RUNNING);
 }
 
 static inline unsigned long
@@ -7227,7 +7230,7 @@ int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		goto unlock;
 	}
 
-	if (p->state == TASK_WAKING)
+	if (READ_ONCE(p->__state) == TASK_WAKING)
 		delta = task_util(p);
 
 	if (task_placement_boost_enabled(p) || fbt_env.need_idle ||
@@ -7549,7 +7552,7 @@ static void migrate_task_rq_fair(struct task_struct *p, int new_cpu)
 	 * min_vruntime -- the latter is done by enqueue_entity() when placing
 	 * the task on the new runqueue.
 	 */
-	if (p->state == TASK_WAKING) {
+	if (READ_ONCE(p->__state) == TASK_WAKING) {
 		struct sched_entity *se = &p->se;
 		struct cfs_rq *cfs_rq = cfs_rq_of(se);
 		u64 min_vruntime;
@@ -10675,7 +10678,7 @@ int active_load_balance_cpu_stop(void *data)
 	target_cpu = busiest_rq->push_cpu;
 	if (push_task) {
 		if (task_on_rq_queued(push_task) &&
-			push_task->state == TASK_RUNNING &&
+			READ_ONCE(push_task->__state) == TASK_RUNNING &&
 			task_cpu(push_task) == busiest_cpu &&
 					cpu_online(target_cpu)) {
 			update_rq_clock(busiest_rq);
@@ -11785,7 +11788,7 @@ static inline bool vruntime_normalized(struct task_struct *p)
 	 *   waiting for actually being woken up by sched_ttwu_pending().
 	 */
 	if (!se->sum_exec_runtime ||
-	    (p->state == TASK_WAKING && p->sched_remote_wakeup))
+	    (READ_ONCE(p->__state) == TASK_WAKING && p->sched_remote_wakeup))
 		return true;
 
 	return false;

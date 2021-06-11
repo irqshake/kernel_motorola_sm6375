@@ -98,7 +98,7 @@ unsigned long get_wchan(struct task_struct *p)
 	unsigned long *fp, *stack_start, *stack_end;
 	int count = 0;
 
-	if (!p || p == current || p->state == TASK_RUNNING)
+	if (!p || p == current || READ_ONCE(p->__state) == TASK_RUNNING)
 		return 0;
 
 	stack_start = (unsigned long *)end_of_stack(p);

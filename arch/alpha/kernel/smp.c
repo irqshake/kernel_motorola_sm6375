@@ -319,8 +319,8 @@ secondary_cpu_start(int cpuid, struct task_struct *idle)
 	DBGS(("KSP 0x%lx PTBR 0x%lx VPTBR 0x%lx UNIQUE 0x%lx\n",
 	      hwpcb->ksp, hwpcb->ptbr, hwrpb->vptb, hwpcb->unique));
 #endif
-	DBGS(("Starting secondary cpu %d: state 0x%lx pal_flags 0x%lx\n",
-	      cpuid, idle->state, ipcb->flags));
+	DBGS(("Starting secondary cpu %d: state 0x%x pal_flags 0x%lx\n",
+	      cpuid, READ_ONCE(idle->__state), ipcb->flags));
 
 	/* Setup HWRPB fields that SRM uses to activate secondary CPU */
 	hwrpb->CPU_restart = __smp_callin;
