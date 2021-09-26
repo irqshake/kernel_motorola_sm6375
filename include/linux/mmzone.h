@@ -1098,6 +1098,10 @@ typedef struct pglist_data {
 #ifdef CONFIG_QGKI
 	ANDROID_OEM_DATA(1);
 #endif
+
+	wait_queue_head_t kshrinkd_wait;
+	struct task_struct *kshrinkd;
+
 #ifdef CONFIG_COMPACTION
 	int kcompactd_max_order;
 	enum zone_type kcompactd_classzone_idx;
