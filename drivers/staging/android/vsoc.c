@@ -445,7 +445,7 @@ static int handle_vsoc_cond_wait(struct file *filp, struct vsoc_cond_wait *arg)
 
 	while (1) {
 		prepare_to_wait(&data->futex_wait_queue, &wait,
-				TASK_INTERRUPTIBLE);
+				TASK_INTERRUPTIBLE|TASK_FREEZABLE);
 		/*
 		 * Check the sentinel value after prepare_to_wait. If the value
 		 * changes after this check the writer will call signal,
@@ -460,14 +460,14 @@ static int handle_vsoc_cond_wait(struct file *filp, struct vsoc_cond_wait *arg)
 		if (to) {
 			hrtimer_sleeper_start_expires(to, HRTIMER_MODE_ABS);
 			if (likely(to->task))
-				freezable_schedule();
+				schedule();
 			hrtimer_cancel(&to->timer);
 			if (!to->task) {
 				ret = -ETIMEDOUT;
 				break;
 			}
 		} else {
-			freezable_schedule();
+			schedule();
 		}
 		/* Count the number of times that we woke up. This is useful
 		 * for unit testing.
