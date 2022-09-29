@@ -100,7 +100,7 @@ typedef union LZ4_streamDecode_u LZ4_streamDecode_t;
  * bytes; anything from kmalloc() or vmalloc() already is.  The entry
  * points warn about a misaligned buffer and fail the call.
  */
-#define LZ4_MEM_COMPRESS	16416
+#define LZ4_MEM_COMPRESS	2080
 #define LZ4HC_MEM_COMPRESS	262200
 #define LZ4HC_MEM_COMPRESS_OPT	327784	/* with the optimal parser's workspace */
 #define LZ4_MEM_DECOMPRESS	32

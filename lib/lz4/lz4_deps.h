@@ -102,6 +102,12 @@ static void LZ4_free(void *p) { }
 #define LZ4_compress_HC_continue	__lz4_compress_HC_continue
 #define LZ4_saveDictHC			__lz4_saveDictHC
 
+/*
+ * 2KB hash table for the compressor, enough for zRAM's 4KB blocks.
+ * Must match LZ4_MEM_COMPRESS in <linux/lz4.h>.
+ */
+#define LZ4_MEMORY_USAGE 11
+
 #include "upstream/lz4.h"
 
 #endif /* __LZ4_DEPS_H__ */
