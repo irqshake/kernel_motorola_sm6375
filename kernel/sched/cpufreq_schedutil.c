@@ -75,7 +75,6 @@ struct sugov_cpu {
 	unsigned int flags;
 
 	unsigned long		bw_dl;
-	unsigned long		max;
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
@@ -433,13 +432,12 @@ unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 	return min(max, util);
 }
 
-static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu)
+static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu,
+				    unsigned long max)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
-	unsigned long max = arch_scale_cpu_capacity(sg_cpu->cpu);
 	unsigned long util;
 
-	sg_cpu->max = max;
 	sg_cpu->bw_dl = cpu_bw_dl(rq);
 
 #ifdef CONFIG_SCHED_WALT
@@ -528,7 +526,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
  * @sg_cpu: the sugov data for the cpu to boost
  * @time: the update time from the caller
  * @util: the utilization to (eventually) boost
- * @max: the maximum value the utilization can be boosted to
+ * @max_cap: the max CPU capacity
  *
  * A CPU running a task which woken up after an IO operation can have its
  * utilization boosted to speed up the completion of those IO operations.
@@ -543,7 +541,7 @@ static void sugov_iowait_boost(struct sugov_cpu *sg_cpu, u64 time,
  * being more conservative on tasks which does sporadic IO operations.
  */
 static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
-					unsigned long util, unsigned long max)
+					unsigned long util, unsigned long max_cap)
 {
 	unsigned long boost;
 
@@ -572,7 +570,7 @@ static unsigned long sugov_iowait_apply(struct sugov_cpu *sg_cpu, u64 time,
 	 * @util is already in capacity scale; convert iowait_boost
 	 * into the same scale so we can compare.
 	 */
-	boost = (sg_cpu->iowait_boost * max) >> SCHED_CAPACITY_SHIFT;
+	boost = (sg_cpu->iowait_boost * max_cap) >> SCHED_CAPACITY_SHIFT;
 	return max(boost, util);
 }
 
@@ -640,7 +638,7 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-	unsigned long util, max, hs_util, boost_util;
+	unsigned long util, max_cap, hs_util, boost_util;
 	unsigned int next_f;
 
 	if (!sg_policy->tunables->pl && flags & SCHED_CPUFREQ_PL)
@@ -654,12 +652,12 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 	if (!sugov_should_update_freq(sg_policy, time))
 		return;
 
-	sg_cpu->util = util = sugov_get_util(sg_cpu);
-	max = sg_cpu->max;
+	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
+	sg_cpu->util = util = sugov_get_util(sg_cpu, max_cap);
 	sg_cpu->flags = flags;
 
-	if (sg_policy->max != max) {
-		sg_policy->max = max;
+	if (sg_policy->max != max_cap) {
+		sg_policy->max = max_cap;
 		hs_util = target_util(sg_policy,
 				       sg_policy->tunables->hispeed_freq);
 		sg_policy->hispeed_util = hs_util;
@@ -669,17 +667,17 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		sg_policy->rtg_boost_util = boost_util;
 	}
 
-	util = sugov_iowait_apply(sg_cpu, time, util, max);
+	util = sugov_iowait_apply(sg_cpu, time, util, max_cap);
 	sugov_calc_avg_cap(sg_policy, sg_cpu->walt_load.ws,
 			   sg_policy->policy->cur);
 
 	trace_sugov_util_update(sg_cpu->cpu, sg_cpu->util,
-				sg_policy->avg_cap, max, sg_cpu->walt_load.nl,
+				sg_policy->avg_cap, max_cap, sg_cpu->walt_load.nl,
 				sg_cpu->walt_load.pl,
 				sg_cpu->walt_load.rtgb_active, flags);
 
-	sugov_walt_adjust(sg_cpu, &util, &max);
-	next_f = get_next_freq(sg_policy, util, max);
+	sugov_walt_adjust(sg_cpu, &util, &max_cap);
+	next_f = get_next_freq(sg_policy, util, max_cap);
 
 	/*
 	 * This code runs under rq->lock for the target CPU, so it won't run
@@ -700,12 +698,14 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
 	struct cpufreq_policy *policy = sg_policy->policy;
 	u64 last_freq_update_time = sg_policy->last_freq_update_time;
-	unsigned long util = 0, max = 1;
+	unsigned long util = 0, max_cap;
 	unsigned int j;
+
+	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
 
 	for_each_cpu(j, policy->cpus) {
 		struct sugov_cpu *j_sg_cpu = &per_cpu(sugov_cpu, j);
-		unsigned long j_util, j_max;
+		unsigned long j_util;
 		s64 delta_ns;
 
 		/*
@@ -722,26 +722,15 @@ static unsigned int sugov_next_freq_shared(struct sugov_cpu *sg_cpu, u64 time)
 			continue;
 		}
 
-		/*
-		 * If the util value for all CPUs in a policy is 0, just using >
-		 * will result in a max value of 1. WALT stats can later update
-		 * the aggregated util value, causing get_next_freq() to compute
-		 * freq = max_freq * 1.25 * (util / max) for nonzero util,
-		 * leading to spurious jumps to fmax.
-		 */
 		j_util = j_sg_cpu->util;
-		j_max = j_sg_cpu->max;
-		j_util = sugov_iowait_apply(j_sg_cpu, time, j_util, j_max);
+		j_util = sugov_iowait_apply(j_sg_cpu, time, j_util, max_cap);
 
-		if (j_util * max >= j_max * util) {
-			util = j_util;
-			max = j_max;
-		}
+		util = max(j_util, util);
 
-		sugov_walt_adjust(j_sg_cpu, &util, &max);
+		sugov_walt_adjust(j_sg_cpu, &util, &max_cap);
 	}
 
-	return get_next_freq(sg_policy, util, max);
+	return get_next_freq(sg_policy, util, max_cap);
 }
 
 static void
@@ -749,18 +738,19 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 {
 	struct sugov_cpu *sg_cpu = container_of(hook, struct sugov_cpu, update_util);
 	struct sugov_policy *sg_policy = sg_cpu->sg_policy;
-	unsigned long hs_util, boost_util;
+	unsigned long hs_util, boost_util, max_cap;
 	unsigned int next_f;
 
 	if (!sg_policy->tunables->pl && flags & SCHED_CPUFREQ_PL)
 		return;
 
-	sg_cpu->util = sugov_get_util(sg_cpu);
+	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
+	sg_cpu->util = sugov_get_util(sg_cpu, max_cap);
 	sg_cpu->flags = flags;
 	raw_spin_lock(&sg_policy->update_lock);
 
-	if (sg_policy->max != sg_cpu->max) {
-		sg_policy->max = sg_cpu->max;
+	if (sg_policy->max != max_cap) {
+		sg_policy->max = max_cap;
 		hs_util = target_util(sg_policy,
 					sg_policy->tunables->hispeed_freq);
 		sg_policy->hispeed_util = hs_util;
@@ -778,7 +768,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 	ignore_dl_rate_limit(sg_cpu, sg_policy);
 
 	trace_sugov_util_update(sg_cpu->cpu, sg_cpu->util, sg_policy->avg_cap,
-				sg_cpu->max, sg_cpu->walt_load.nl,
+				max_cap, sg_cpu->walt_load.nl,
 				sg_cpu->walt_load.pl,
 				sg_cpu->walt_load.rtgb_active, flags);
 
