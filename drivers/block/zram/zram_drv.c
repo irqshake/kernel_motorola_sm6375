@@ -2301,26 +2301,73 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 	return 0;
 }
 
-static void __zram_make_request(struct zram *zram, struct bio *bio)
+static void zram_bio_read(struct zram *zram, struct bio *bio)
 {
+	struct request_queue *q = zram->disk->queue;
 	struct bvec_iter iter;
 	struct bio_vec bv;
 
 	bio_for_each_segment(bv, bio, iter) {
+		unsigned long start_time = jiffies;
 		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
 				SECTOR_SHIFT;
 
-		if (zram_bvec_rw(zram, &bv, index, offset, bio_op(bio),
-				bio) < 0)
-			goto out;
+		generic_start_io_acct(q, bio_op(bio),
+				bv.bv_len >> SECTOR_SHIFT,
+				&zram->disk->part0);
+
+		if (zram_bvec_read(zram, &bv, index, offset, bio) < 0) {
+			atomic64_inc(&zram->stats.failed_reads);
+			generic_end_io_acct(q, bio_op(bio),
+					&zram->disk->part0, start_time);
+			bio->bi_status = BLK_STS_IOERR;
+			break;
+		}
+		flush_dcache_page(bv.bv_page);
+
+		generic_end_io_acct(q, bio_op(bio), &zram->disk->part0,
+				start_time);
+
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
 	}
-
 	bio_endio(bio);
-	return;
+}
 
-out:
-	bio_io_error(bio);
+static void zram_bio_write(struct zram *zram, struct bio *bio)
+{
+	struct request_queue *q = zram->disk->queue;
+	struct bvec_iter iter;
+	struct bio_vec bv;
+
+	bio_for_each_segment(bv, bio, iter) {
+		unsigned long start_time = jiffies;
+		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
+		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
+				SECTOR_SHIFT;
+
+		generic_start_io_acct(q, bio_op(bio),
+				bv.bv_len >> SECTOR_SHIFT,
+				&zram->disk->part0);
+
+		if (zram_bvec_write(zram, &bv, index, offset, bio) < 0) {
+			atomic64_inc(&zram->stats.failed_writes);
+			generic_end_io_acct(q, bio_op(bio),
+					&zram->disk->part0, start_time);
+			bio->bi_status = BLK_STS_IOERR;
+			break;
+		}
+
+		generic_end_io_acct(q, bio_op(bio), &zram->disk->part0,
+				start_time);
+
+		zram_slot_lock(zram, index);
+		zram_accessed(zram, index);
+		zram_slot_unlock(zram, index);
+	}
+	bio_endio(bio);
 }
 
 /*
@@ -2332,8 +2379,10 @@ static blk_qc_t zram_make_request(struct request_queue *queue, struct bio *bio)
 
 	switch (bio_op(bio)) {
 	case REQ_OP_READ:
+		zram_bio_read(zram, bio);
+		break;
 	case REQ_OP_WRITE:
-		__zram_make_request(zram, bio);
+		zram_bio_write(zram, bio);
 		break;
 	case REQ_OP_DISCARD:
 	case REQ_OP_WRITE_ZEROES:
