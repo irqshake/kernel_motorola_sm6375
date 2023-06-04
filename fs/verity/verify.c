@@ -182,31 +182,39 @@ out:
 	return err == 0;
 }
 
-static bool verify_data_blocks(struct inode *inode,
-			       const struct fsverity_info *vi,
-			       struct ahash_request *req,
-			       struct folio *data_folio, size_t len,
+static bool verify_data_blocks(struct folio *data_folio, size_t len,
 			       size_t offset, unsigned long max_ra_pages)
 {
+	struct inode *inode = data_folio->mapping->host;
+	const struct fsverity_info *vi = inode->i_verity_info;
 	const unsigned int block_size = vi->tree_params.block_size;
 	u64 pos = (u64)data_folio->index << PAGE_SHIFT;
+	struct ahash_request *req;
+	bool valid = false;
 
 	if (WARN_ON_ONCE(len <= 0 || !IS_ALIGNED(len | offset, block_size)))
 		return false;
 	if (WARN_ON_ONCE(!folio_test_locked(data_folio) ||
 			 folio_test_uptodate(data_folio)))
 		return false;
+
+	/* This allocation never fails, since it's mempool-backed. */
+	req = fsverity_alloc_hash_request(vi->tree_params.hash_alg, GFP_NOFS);
+
 	do {
 		struct page *data_page =
 			folio_page(data_folio, offset >> PAGE_SHIFT);
 
 		if (!verify_data_block(inode, vi, req, data_page,
 				       pos + offset, max_ra_pages))
-			return false;
+			goto out;
 		offset += block_size;
 		len -= block_size;
 	} while (len);
-	return true;
+	valid = true;
+out:
+	fsverity_free_hash_request(vi->tree_params.hash_alg, req);
+	return valid;
 }
 
 /**
@@ -223,19 +231,7 @@ static bool verify_data_blocks(struct inode *inode,
  */
 bool fsverity_verify_blocks(struct folio *folio, size_t len, size_t offset)
 {
-	struct inode *inode = folio->mapping->host;
-	const struct fsverity_info *vi = inode->i_verity_info;
-	struct ahash_request *req;
-	bool valid;
-
-	/* This allocation never fails, since it's mempool-backed. */
-	req = fsverity_alloc_hash_request(vi->tree_params.hash_alg, GFP_NOFS);
-
-	valid = verify_data_blocks(inode, vi, req, folio, len, offset, 0);
-
-	fsverity_free_hash_request(vi->tree_params.hash_alg, req);
-
-	return valid;
+	return verify_data_blocks(folio, len, offset, 0);
 }
 EXPORT_SYMBOL_GPL(fsverity_verify_blocks);
 
@@ -258,17 +254,10 @@ EXPORT_SYMBOL_GPL(fsverity_verify_blocks);
  */
 void fsverity_verify_bio(struct bio *bio)
 {
-	struct inode *inode = bio_first_page_all(bio)->mapping->host;
-	const struct fsverity_info *vi = inode->i_verity_info;
-	const struct merkle_tree_params *params = &vi->tree_params;
-	struct ahash_request *req;
 	struct bio_vec *bv;
 	struct bvec_iter_all iter_all;
 	struct folio_iter fi;
 	unsigned long max_ra_pages = 0;
-
-	/* This allocation never fails, since it's mempool-backed. */
-	req = fsverity_alloc_hash_request(params->hash_alg, GFP_NOFS);
 
 	if (bio->bi_opf & REQ_RAHEAD) {
 		/*
@@ -287,12 +276,10 @@ void fsverity_verify_bio(struct bio *bio)
 
 	bio_for_each_folio_all(fi, bio) {
 		if (!folio_test_error(fi.folio) &&
-		    !verify_data_blocks(inode, vi, req, fi.folio, fi.length,
-					fi.offset, max_ra_pages))
+		    !verify_data_blocks(fi.folio, fi.length, fi.offset,
+					max_ra_pages))
 			folio_set_error(fi.folio);
 	}
-
-	fsverity_free_hash_request(params->hash_alg, req);
 }
 EXPORT_SYMBOL_GPL(fsverity_verify_bio);
 #endif /* CONFIG_BLOCK */
