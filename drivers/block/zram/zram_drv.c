@@ -2246,70 +2246,70 @@ static int zram_bvec_rw(struct zram *zram, struct bio_vec *bvec, u32 index,
 
 static void zram_bio_read(struct zram *zram, struct bio *bio)
 {
+	unsigned long start_time = jiffies;
 	struct request_queue *q = zram->disk->queue;
-	struct bvec_iter iter;
-	struct bio_vec bv;
+	struct bvec_iter iter = bio->bi_iter;
 
-	bio_for_each_segment(bv, bio, iter) {
-		unsigned long start_time = jiffies;
+	generic_start_io_acct(q, bio_op(bio), bio_sectors(bio),
+			&zram->disk->part0);
+
+	do {
 		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
 				SECTOR_SHIFT;
+		struct bio_vec bv = bio_iter_iovec(bio, iter);
 
-		generic_start_io_acct(q, bio_op(bio),
-				bv.bv_len >> SECTOR_SHIFT,
-				&zram->disk->part0);
+		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
 
 		if (zram_bvec_read(zram, &bv, index, offset, bio) < 0) {
 			atomic64_inc(&zram->stats.failed_reads);
-			generic_end_io_acct(q, bio_op(bio),
-					&zram->disk->part0, start_time);
 			bio->bi_status = BLK_STS_IOERR;
 			break;
 		}
 		flush_dcache_page(bv.bv_page);
 
-		generic_end_io_acct(q, bio_op(bio), &zram->disk->part0,
-				start_time);
-
 		zram_slot_lock(zram, index);
 		zram_accessed(zram, index);
 		zram_slot_unlock(zram, index);
-	}
+
+		bio_advance_iter(bio, &iter, bv.bv_len);
+	} while (iter.bi_size);
+
+	generic_end_io_acct(q, bio_op(bio), &zram->disk->part0, start_time);
 	bio_endio(bio);
 }
 
 static void zram_bio_write(struct zram *zram, struct bio *bio)
 {
+	unsigned long start_time = jiffies;
 	struct request_queue *q = zram->disk->queue;
-	struct bvec_iter iter;
-	struct bio_vec bv;
+	struct bvec_iter iter = bio->bi_iter;
 
-	bio_for_each_segment(bv, bio, iter) {
-		unsigned long start_time = jiffies;
+	generic_start_io_acct(q, bio_op(bio), bio_sectors(bio),
+			&zram->disk->part0);
+
+	do {
 		u32 index = iter.bi_sector >> SECTORS_PER_PAGE_SHIFT;
 		u32 offset = (iter.bi_sector & (SECTORS_PER_PAGE - 1)) <<
 				SECTOR_SHIFT;
+		struct bio_vec bv = bio_iter_iovec(bio, iter);
 
-		generic_start_io_acct(q, bio_op(bio),
-				bv.bv_len >> SECTOR_SHIFT,
-				&zram->disk->part0);
+		bv.bv_len = min_t(u32, bv.bv_len, PAGE_SIZE - offset);
 
 		if (zram_bvec_write(zram, &bv, index, offset, bio) < 0) {
 			atomic64_inc(&zram->stats.failed_writes);
-			generic_end_io_acct(q, bio_op(bio),
-					&zram->disk->part0, start_time);
 			bio->bi_status = BLK_STS_IOERR;
 			break;
 		}
 
-		generic_end_io_acct(q, bio_op(bio), &zram->disk->part0,
-				start_time);
-
 		zram_slot_lock(zram, index);
 		zram_accessed(zram, index);
 		zram_slot_unlock(zram, index);
-	}
+
+		bio_advance_iter(bio, &iter, bv.bv_len);
+	} while (iter.bi_size);
+
+	generic_end_io_acct(q, bio_op(bio), &zram->disk->part0, start_time);
 	bio_endio(bio);
 }
 
