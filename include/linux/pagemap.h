@@ -917,6 +917,7 @@ static inline int wait_on_page_locked_killable(struct page *page)
 
 int folio_put_wait_locked(struct folio *folio, int state);
 
+void folio_end_read(struct folio *folio, bool success);
 void wait_on_page_writeback(struct page *page);
 int wait_on_page_writeback_killable(struct page *page);
 void folio_wait_writeback(struct folio *folio);
