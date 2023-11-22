@@ -72,9 +72,10 @@ struct sugov_cpu {
 	struct walt_cpu_load	walt_load;
 
 	unsigned long util;
+	unsigned long walt_util;
 	unsigned int flags;
 
-	unsigned long		bw_dl;
+	unsigned long		bw_min;
 };
 
 static DEFINE_PER_CPU(struct sugov_cpu, sugov_cpu);
@@ -326,6 +327,23 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
 	return l_freq;
 }
 
+unsigned long sugov_effective_cpu_perf(int cpu, unsigned long actual,
+				 unsigned long min,
+				 unsigned long max)
+{
+	/* Add dvfs headroom to actual utilization */
+	actual = map_util_perf(actual);
+	/* Actually we don't need to target the max performance */
+	if (actual < max)
+		max = actual;
+
+	/*
+	 * Ensure at least minimum performance while providing more compute
+	 * capacity when possible.
+	 */
+	return max(min, max);
+}
+
 /*
  * This function computes an effective utilization for the given CPU, to be
  * used for frequency selection given the linear relation: f = u * f_max.
@@ -347,16 +365,12 @@ static unsigned int get_next_freq(struct sugov_policy *sg_policy,
  * required to meet deadlines.
  */
 unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
-				 unsigned long max, enum schedutil_type type,
-				 struct task_struct *p)
+				 unsigned long *min, unsigned long *max)
 {
-	unsigned long dl_util, util, irq;
+	unsigned long util, irq, scale;
 	struct rq *rq = cpu_rq(cpu);
 
-	if (!uclamp_is_used() && sched_feat(SUGOV_RT_MAX_FREQ) &&
-	    type == FREQUENCY_UTIL && rt_rq_is_runnable(&rq->rt)) {
-		return max;
-	}
+	scale = arch_scale_cpu_capacity(cpu);
 
 	/*
 	 * Early check to see if IRQ/steal time saturates the CPU, can be
@@ -364,91 +378,97 @@ unsigned long schedutil_cpu_util(int cpu, unsigned long util_cfs,
 	 * update_irq_load_avg().
 	 */
 	irq = cpu_util_irq(rq);
-	if (unlikely(irq >= max))
-		return max;
+	if (unlikely(irq >= scale)) {
+		if (min)
+			*min = scale;
+		if (max)
+			*max = scale;
+		return scale;
+	}
+
+	if (min) {
+		/*
+		 * The minimum utilization returns the highest level between:
+		 * - the computed DL bandwidth needed with the IRQ pressure which
+		 *   steals time to the deadline task.
+		 * - The minimum performance requirement for CFS and/or RT.
+		 */
+		*min = max(irq + cpu_bw_dl(rq),
+			   uclamp_rq_get(rq, UCLAMP_MIN));
+
+		/*
+		 * When an RT task is runnable and uclamp is not used, we must
+		 * ensure that the task will run at maximum compute capacity.
+		 */
+		if (!uclamp_is_used() && sched_feat(SUGOV_RT_MAX_FREQ) &&
+		    rt_rq_is_runnable(&rq->rt))
+			*min = max(*min, scale);
+	}
 
 	/*
 	 * Because the time spend on RT/DL tasks is visible as 'lost' time to
 	 * CFS tasks and we use the same metric to track the effective
 	 * utilization (PELT windows are synchronized) we can directly add them
 	 * to obtain the CPU's actual utilization.
-	 *
-	 * CFS and RT utilization can be boosted or capped, depending on
-	 * utilization clamp constraints requested by currently RUNNABLE
-	 * tasks.
-	 * When there are no CFS RUNNABLE tasks, clamps are released and
-	 * frequency will be gracefully reduced with the utilization decay.
 	 */
 	util = util_cfs + cpu_util_rt(rq);
-	if (type == FREQUENCY_UTIL)
-		util = uclamp_rq_util_with(rq, util, p);
-
-	dl_util = cpu_util_dl(rq);
+	util += cpu_util_dl(rq);
 
 	/*
-	 * For frequency selection we do not make cpu_util_dl() a permanent part
-	 * of this sum because we want to use cpu_bw_dl() later on, but we need
-	 * to check if the CFS+RT+DL sum is saturated (ie. no idle time) such
-	 * that we select f_max when there is no idle time.
-	 *
-	 * NOTE: numerical errors or stop class might cause us to not quite hit
-	 * saturation when we should -- something for later.
+	 * The maximum hint is a soft bandwidth requirement, which can be lower
+	 * than the actual utilization because of uclamp_max requirements.
 	 */
-	if (util + dl_util >= max)
-		return max;
+	if (max)
+		*max = min(scale, uclamp_rq_get(rq, UCLAMP_MAX));
 
-	/*
-	 * OTOH, for energy computation we need the estimated running time, so
-	 * include util_dl and ignore dl_bw.
-	 */
-	if (type == ENERGY_UTIL)
-		util += dl_util;
+	if (util >= scale)
+		return scale;
 
 	/*
 	 * There is still idle time; further improve the number by using the
 	 * irq metric. Because IRQ/steal time is hidden from the task clock we
 	 * need to scale the task numbers:
 	 *
-	 *              max - irq
+	 *              scale - irq
 	 *   U' = irq + --------- * U
-	 *                 max
+	 *                 scale
 	 */
-	util = scale_irq_capacity(util, irq, max);
+	util = scale_irq_capacity(util, irq, scale);
 	util += irq;
 
-	/*
-	 * Bandwidth required by DEADLINE must always be granted while, for
-	 * FAIR and RT, we use blocked utilization of IDLE CPUs as a mechanism
-	 * to gracefully reduce the frequency when no tasks show up for longer
-	 * periods of time.
-	 *
-	 * Ideally we would like to set bw_dl as min/guaranteed freq and util +
-	 * bw_dl as requested freq. However, cpufreq is not yet ready for such
-	 * an interface. So, we only do the latter for now.
-	 */
-	if (type == FREQUENCY_UTIL)
-		util += cpu_bw_dl(rq);
-
-	return min(max, util);
+	return min(scale, util);
 }
 
-static unsigned long sugov_get_util(struct sugov_cpu *sg_cpu,
-				    unsigned long max)
+static void sugov_get_util(struct sugov_cpu *sg_cpu)
 {
 	struct rq *rq = cpu_rq(sg_cpu->cpu);
-	unsigned long util;
-
-	sg_cpu->bw_dl = cpu_bw_dl(rq);
+#ifdef CONFIG_SCHED_WALT
+	unsigned long scale = arch_scale_cpu_capacity(sg_cpu->cpu);
+	unsigned long irq = cpu_util_irq(rq);
+#endif
+	unsigned long min, max, util;
 
 #ifdef CONFIG_SCHED_WALT
 	util = cpu_util_freq_walt(sg_cpu->cpu, &sg_cpu->walt_load);
+	sg_cpu->walt_util = uclamp_rq_util_with(rq, util, NULL);
 
-	return uclamp_rq_util_with(rq, util, NULL);
+	if (unlikely(irq >= scale)) {
+		min = max = scale;
+		util = scale;
+	} else {
+		min = max(irq + cpu_bw_dl(rq),
+			  uclamp_rq_get(rq, UCLAMP_MIN));
+		if (!uclamp_is_used() && sched_feat(SUGOV_RT_MAX_FREQ) &&
+		    rt_rq_is_runnable(&rq->rt))
+			min = max(min, scale);
+		max = min(scale, uclamp_rq_get(rq, UCLAMP_MAX));
+	}
 #else
 	util = cpu_util_cfs(rq);
-
-	return schedutil_cpu_util(sg_cpu->cpu, util, max, FREQUENCY_UTIL, NULL);
+	util = schedutil_cpu_util(sg_cpu->cpu, util, &min, &max);
 #endif
+	sg_cpu->bw_min = min;
+	sg_cpu->util = sugov_effective_cpu_perf(sg_cpu->cpu, util, min, max);
 }
 
 /**
@@ -586,7 +606,7 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	bool is_migration = sg_cpu->flags & SCHED_CPUFREQ_INTERCLUSTER_MIG;
 	bool is_rtg_boost = sg_cpu->walt_load.rtgb_active;
 	unsigned long nl = sg_cpu->walt_load.nl;
-	unsigned long cpu_util = sg_cpu->util;
+	unsigned long cpu_util = sg_cpu->walt_util;
 	bool is_hiload;
 	unsigned long pl = sg_cpu->walt_load.pl;
 
@@ -609,7 +629,7 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
 	if (sg_policy->tunables->pl) {
 		if (conservative_pl())
 			pl = mult_frac(pl, TARGET_LOAD, 100);
-		*util = max(*util, pl);
+		*util = max(*util, map_util_perf(pl));
 	}
 }
 
@@ -619,7 +639,7 @@ static void sugov_walt_adjust(struct sugov_cpu *sg_cpu, unsigned long *util,
  */
 static inline void ignore_dl_rate_limit(struct sugov_cpu *sg_cpu, struct sugov_policy *sg_policy)
 {
-	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_dl)
+	if (cpu_bw_dl(cpu_rq(sg_cpu->cpu)) > sg_cpu->bw_min)
 		sg_policy->limits_changed = true;
 }
 
@@ -630,7 +650,7 @@ static inline unsigned long target_util(struct sugov_policy *sg_policy,
 
 	util = freq_to_util(sg_policy, freq);
 	util = mult_frac(util, TARGET_LOAD, 100);
-	return util;
+	return map_util_perf(util);
 }
 
 static void sugov_update_single(struct update_util_data *hook, u64 time,
@@ -653,7 +673,8 @@ static void sugov_update_single(struct update_util_data *hook, u64 time,
 		return;
 
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
-	sg_cpu->util = util = sugov_get_util(sg_cpu, max_cap);
+	sugov_get_util(sg_cpu);
+	util = sg_cpu->util;
 	sg_cpu->flags = flags;
 
 	if (sg_policy->max != max_cap) {
@@ -745,7 +766,7 @@ sugov_update_shared(struct update_util_data *hook, u64 time, unsigned int flags)
 		return;
 
 	max_cap = arch_scale_cpu_capacity(sg_cpu->cpu);
-	sg_cpu->util = sugov_get_util(sg_cpu, max_cap);
+	sugov_get_util(sg_cpu);
 	sg_cpu->flags = flags;
 	raw_spin_lock(&sg_policy->update_lock);
 
