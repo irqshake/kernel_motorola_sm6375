@@ -1453,10 +1453,15 @@ int f2fs_preallocate_blocks(struct kiocb *iocb, struct iov_iter *from)
 	map.m_may_create = true;
 
 	if (direct_io) {
+		if (f2fs_force_buffered_io(inode, iocb, from)) {
+			flag = F2FS_GET_BLOCK_PRE_AIO;
+		} else {
+			if (f2fs_overwrite_io(inode, iocb->ki_pos,
+						iov_iter_count(from)))
+				return 0;
+			flag = F2FS_GET_BLOCK_PRE_DIO;
+		}
 		map.m_seg_type = f2fs_rw_hint_to_seg_type(iocb->ki_hint);
-		flag = f2fs_force_buffered_io(inode, iocb, from) ?
-					F2FS_GET_BLOCK_PRE_AIO :
-					F2FS_GET_BLOCK_PRE_DIO;
 		goto map_blocks;
 	}
 	if (iocb->ki_pos + iov_iter_count(from) > MAX_INLINE_DATA(inode)) {
@@ -1805,7 +1810,8 @@ static int get_data_block_dio_write(struct inode *inode, sector_t iblock,
 	return __get_data_block(inode, iblock, bh_result, create,
 				F2FS_GET_BLOCK_DIO, NULL,
 				f2fs_rw_hint_to_seg_type(inode->i_write_hint),
-				IS_SWAPFILE(inode) ? false : true);
+				!IS_SWAPFILE(inode) &&
+				(create || f2fs_lfs_mode(F2FS_I_SB(inode))));
 }
 
 static int get_data_block_dio(struct inode *inode, sector_t iblock,
