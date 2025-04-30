@@ -10,6 +10,7 @@
 #include <linux/slab.h>
 #include <linux/err.h>
 #include <linux/log2.h>
+#include <linux/scatterlist.h>
 #include <linux/uaccess.h>
 #include <linux/kfifo.h>
 
