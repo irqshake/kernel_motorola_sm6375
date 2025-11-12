@@ -1422,7 +1422,7 @@ retry:
 			clear_cold_data(page);
 			if (err == -ENOMEM) {
 				congestion_wait(BLK_RW_ASYNC,
-						DEFAULT_IO_TIMEOUT);
+						DEFAULT_SCHEDULE_TIMEOUT);
 				goto retry;
 			}
 			if (is_dirty)
