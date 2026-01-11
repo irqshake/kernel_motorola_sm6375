@@ -2502,7 +2502,7 @@ next_folio:
 	ffs = NULL;
 	nrpages = folio_nr_pages(folio);
 
-	for (; nrpages; nrpages--, max_nr_pages--) {
+	for (; nrpages; nrpages--, max_nr_pages--, index++, offset++) {
 		sector_t block_nr;
 		/*
 		 * Map blocks using the previous result first.
@@ -2593,8 +2593,6 @@ submit_and_realloc:
 		f2fs_update_iostat(F2FS_I_SB(inode), FS_DATA_READ_IO,
 				F2FS_BLKSIZE);
 		last_block_in_bio = block_nr;
-		index++;
-		offset++;
 	}
 	if (rac) {
 		if (!folio_in_bio) {
