@@ -362,9 +362,9 @@ static ssize_t initstate_show(struct device *dev,
 	u32 val;
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	val = init_done(zram);
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return sysfs_emit(buf, "%u\n", val);
 }
@@ -388,9 +388,9 @@ static ssize_t mem_limit_store(struct device *dev,
 	if (buf == tmp) /* no chars parsed, invalid input */
 		return -EINVAL;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	zram->limit_pages = PAGE_ALIGN(limit) >> PAGE_SHIFT;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	return len;
 }
@@ -406,12 +406,12 @@ static ssize_t mem_used_max_store(struct device *dev,
 	if (err || val != 0)
 		return -EINVAL;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	if (init_done(zram)) {
 		atomic_long_set(&zram->stats.max_used_pages,
 				zs_get_total_pages(zram->mem_pool));
 	}
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return len;
 }
@@ -475,7 +475,7 @@ static ssize_t idle_store(struct device *dev,
 			goto out;
 	}
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	if (!init_done(zram))
 		goto out_unlock;
 
@@ -484,7 +484,7 @@ static ssize_t idle_store(struct device *dev,
 	rv = len;
 
 out_unlock:
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 out:
 	return rv;
 }
@@ -539,13 +539,13 @@ static ssize_t bd_stat_show(struct device *dev, struct device_attribute *attr,
 	struct zram *zram = dev_to_zram(dev);
 	ssize_t ret;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	ret = sysfs_emit(buf,
 			 "%8llu %8llu %8llu\n",
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_count)),
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_reads)),
 			 FOUR_K((u64)atomic64_read(&zram->stats.bd_writes)));
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return ret;
 }
@@ -560,14 +560,14 @@ static ssize_t writeback_compressed_store(struct device *dev,
 	if (kstrtobool(buf, &val))
 		return -EINVAL;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (init_done(zram)) {
-		up_write(&zram->init_lock);
+		up_write(&zram->dev_lock);
 		return -EBUSY;
 	}
 
 	zram->wb_compressed = val;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	return len;
 }
@@ -579,9 +579,9 @@ static ssize_t writeback_compressed_show(struct device *dev,
 	bool val;
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	val = zram->wb_compressed;
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return sysfs_emit(buf, "%d\n", val);
 }
@@ -597,9 +597,9 @@ static ssize_t writeback_limit_enable_store(struct device *dev,
 	if (kstrtoull(buf, 10, &val))
 		return ret;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	zram->wb_limit_enable = val;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	ret = len;
 
 	return ret;
@@ -612,9 +612,9 @@ static ssize_t writeback_limit_enable_show(struct device *dev,
 	bool val;
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	val = zram->wb_limit_enable;
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return sysfs_emit(buf, "%d\n", val);
 }
@@ -640,9 +640,9 @@ static ssize_t writeback_limit_store(struct device *dev,
 	 */
 	val = rounddown(val, PAGE_SIZE / 4096);
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	zram->bd_wb_limit = val;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	ret = len;
 
 	return ret;
@@ -654,9 +654,9 @@ static ssize_t writeback_limit_show(struct device *dev,
 	u64 val;
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	val = zram->bd_wb_limit;
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return sysfs_emit(buf, "%llu\n", val);
 }
@@ -674,9 +674,9 @@ static ssize_t writeback_batch_size_store(struct device *dev,
 	if (!val)
 		return -EINVAL;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	zram->wb_batch_size = val;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	return len;
 }
@@ -688,9 +688,9 @@ static ssize_t writeback_batch_size_show(struct device *dev,
 	u32 val;
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	val = zram->wb_batch_size;
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return sysfs_emit(buf, "%u\n", val);
 }
@@ -725,11 +725,11 @@ static ssize_t backing_dev_show(struct device *dev,
 	char *p;
 	ssize_t ret;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	file = zram->backing_dev;
 	if (!file) {
 		memcpy(buf, "none\n", 5);
-		up_read(&zram->init_lock);
+		up_read(&zram->dev_lock);
 		return 5;
 	}
 
@@ -743,7 +743,7 @@ static ssize_t backing_dev_show(struct device *dev,
 	memmove(buf, p, ret);
 	buf[ret++] = '\n';
 out:
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 	return ret;
 }
 
@@ -765,7 +765,7 @@ static ssize_t backing_dev_store(struct device *dev,
 	if (!file_name)
 		return -ENOMEM;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (init_done(zram)) {
 		pr_info("Can't setup backing device for initialized device\n");
 		err = -EBUSY;
@@ -839,7 +839,7 @@ static ssize_t backing_dev_store(struct device *dev,
 	 */
 	zram->disk->queue->backing_dev_info->capabilities &=
 			~BDI_CAP_SYNCHRONOUS_IO;
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	pr_info("setup backing device %s\n", file_name);
 	kfree(file_name);
@@ -855,7 +855,7 @@ out:
 	if (backing_dev)
 		filp_close(backing_dev, NULL);
 
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	kfree(file_name);
 
@@ -962,7 +962,7 @@ release_wb_ctl:
 
 static void zram_account_writeback_rollback(struct zram *zram)
 {
-	lockdep_assert_held_write(&zram->init_lock);
+	lockdep_assert_held_write(&zram->dev_lock);
 
 	if (zram->wb_limit_enable)
 		zram->bd_wb_limit +=  1UL << (PAGE_SHIFT - 12);
@@ -970,7 +970,7 @@ static void zram_account_writeback_rollback(struct zram *zram)
 
 static void zram_account_writeback_submit(struct zram *zram)
 {
-	lockdep_assert_held_write(&zram->init_lock);
+	lockdep_assert_held_write(&zram->dev_lock);
 
 	if (zram->wb_limit_enable && zram->bd_wb_limit > 0)
 		zram->bd_wb_limit -=  1UL << (PAGE_SHIFT - 12);
@@ -1326,9 +1326,9 @@ static ssize_t writeback_store(struct device *dev,
 	ssize_t ret = len;
 	int err, mode = 0;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (!init_done(zram)) {
-		up_write(&zram->init_lock);
+		up_write(&zram->dev_lock);
 		return -EINVAL;
 	}
 
@@ -1418,7 +1418,7 @@ static ssize_t writeback_store(struct device *dev,
 release_init_lock:
 	release_pp_ctl(zram, pp_ctl);
 	release_wb_ctl(wb_ctl);
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	return ret;
 }
@@ -1640,9 +1640,9 @@ static ssize_t read_block_state(struct file *file, char __user *buf,
 	if (!kbuf)
 		return -ENOMEM;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	if (!init_done(zram)) {
-		up_read(&zram->init_lock);
+		up_read(&zram->dev_lock);
 		kvfree(kbuf);
 		return -EINVAL;
 	}
@@ -1678,7 +1678,7 @@ next:
 		*ppos += 1;
 	}
 
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 	if (copy_to_user(buf, kbuf, written))
 		written = -EFAULT;
 	kvfree(kbuf);
@@ -1745,16 +1745,16 @@ static int __comp_algorithm_store(struct zram *zram, u32 prio, const char *buf)
 		return -EINVAL;
 	}
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (init_done(zram)) {
-		up_write(&zram->init_lock);
+		up_write(&zram->dev_lock);
 		kfree(compressor);
 		pr_info("Can't change algorithm for initialized device\n");
 		return -EBUSY;
 	}
 
 	comp_algorithm_set(zram, prio, compressor);
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	return 0;
 }
 
@@ -1875,9 +1875,9 @@ static ssize_t comp_algorithm_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	ssize_t sz;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	sz = zcomp_available_show(zram->comp_algs[ZRAM_PRIMARY_COMP], buf, 0);
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 	return sz;
 }
 
@@ -1902,7 +1902,7 @@ static ssize_t recomp_algorithm_show(struct device *dev,
 	ssize_t sz = 0;
 	u32 prio;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	for (prio = ZRAM_SECONDARY_COMP; prio < ZRAM_MAX_COMPS; prio++) {
 		if (!zram->comp_algs[prio])
 			continue;
@@ -1910,7 +1910,7 @@ static ssize_t recomp_algorithm_show(struct device *dev,
 		sz += sysfs_emit_at(buf, sz, "#%d: ", prio);
 		sz += zcomp_available_show(zram->comp_algs[prio], buf, sz);
 	}
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 	return sz;
 }
 
@@ -1961,14 +1961,14 @@ static ssize_t compact_store(struct device *dev,
 {
 	struct zram *zram = dev_to_zram(dev);
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	if (!init_done(zram)) {
-		up_read(&zram->init_lock);
+		up_read(&zram->dev_lock);
 		return -EINVAL;
 	}
 
 	zs_compact(zram->mem_pool);
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return len;
 }
@@ -1979,13 +1979,13 @@ static ssize_t io_stat_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	ssize_t ret;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	ret = sysfs_emit(buf,
 			"%8llu %8llu 0 %8llu\n",
 			(u64)atomic64_read(&zram->stats.failed_reads),
 			(u64)atomic64_read(&zram->stats.failed_writes),
 			(u64)atomic64_read(&zram->stats.notify_free));
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return ret;
 }
@@ -2001,7 +2001,7 @@ static ssize_t mm_stat_show(struct device *dev,
 
 	memset(&pool_stats, 0x00, sizeof(struct zs_pool_stats));
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	if (init_done(zram)) {
 		mem_used = zs_get_total_pages(zram->mem_pool);
 		zs_pool_stats(zram->mem_pool, &pool_stats);
@@ -2020,7 +2020,7 @@ static ssize_t mm_stat_show(struct device *dev,
 			(u64)atomic64_read(&zram->stats.same_pages),
 			atomic_long_read(&pool_stats.pages_compacted),
 			(u64)atomic64_read(&zram->stats.huge_pages));
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return ret;
 }
@@ -2032,12 +2032,12 @@ static ssize_t debug_stat_show(struct device *dev,
 	struct zram *zram = dev_to_zram(dev);
 	ssize_t ret;
 
-	down_read(&zram->init_lock);
+	down_read(&zram->dev_lock);
 	ret = sysfs_emit(buf,
 			"version: %d\n0 %8llu\n",
 			version,
 			(u64)atomic64_read(&zram->stats.miss_free));
-	up_read(&zram->init_lock);
+	up_read(&zram->dev_lock);
 
 	return ret;
 }
@@ -2709,7 +2709,7 @@ static ssize_t recompress_store(struct device *dev,
 	if (threshold >= huge_class_size)
 		return -EINVAL;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (!init_done(zram)) {
 		ret = -EINVAL;
 		goto release_init_lock;
@@ -2785,7 +2785,7 @@ release_init_lock:
 	if (page)
 		__free_page(page);
 	release_pp_ctl(zram, ctl);
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	return ret;
 }
 #endif
@@ -3084,7 +3084,7 @@ static void zram_reset_device(struct zram *zram)
 {
 	u64 disksize;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 
 	zram->limit_pages = 0;
 
@@ -3094,7 +3094,7 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity(zram->disk, 0);
 	part_stat_set_all(&zram->disk->part0, 0);
 
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	/* I/O operation under all of CPU are done so let's free */
 	zram_meta_free(zram, disksize);
 	zram_destroy_comps(zram);
@@ -3116,7 +3116,7 @@ static ssize_t disksize_store(struct device *dev,
 	if (!disksize)
 		return -EINVAL;
 
-	down_write(&zram->init_lock);
+	down_write(&zram->dev_lock);
 	if (init_done(zram)) {
 		pr_info("Cannot change disksize for initialized device\n");
 		err = -EBUSY;
@@ -3149,7 +3149,7 @@ static ssize_t disksize_store(struct device *dev,
 	set_capacity(zram->disk, zram->disksize >> SECTOR_SHIFT);
 
 	revalidate_disk(zram->disk);
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 
 	return len;
 
@@ -3157,7 +3157,7 @@ out_free_comps:
 	zram_destroy_comps(zram);
 	zram_meta_free(zram, disksize);
 out_unlock:
-	up_write(&zram->init_lock);
+	up_write(&zram->dev_lock);
 	return err;
 }
 
@@ -3314,7 +3314,7 @@ static int zram_add(void)
 		goto out_free_dev;
 	device_id = ret;
 
-	init_rwsem(&zram->init_lock);
+	init_rwsem(&zram->dev_lock);
 #ifdef CONFIG_ZRAM_WRITEBACK
 	zram->wb_batch_size = 32;
 	zram->wb_compressed = false;
