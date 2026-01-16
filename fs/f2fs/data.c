@@ -2607,17 +2607,15 @@ err_out:
 		return ret;
 	}
 
-	if (ret) {
+out:
+	if (bio)
 		__submit_bio(F2FS_I_SB(inode), bio, DATA);
-
+	if (ret) {
 		/* Wait bios and clear uptodate. */
 		folio_lock(folio);
 		folio_clear_uptodate(folio);
 		folio_unlock(folio);
 	}
-out:
-	if (bio)
-		__submit_bio(F2FS_I_SB(inode), bio, DATA);
 	return ret;
 }
 
