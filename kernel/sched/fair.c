@@ -79,6 +79,8 @@ static unsigned int sched_nr_latency = 8;
  */
 unsigned int sysctl_sched_child_runs_first __read_mostly;
 
+unsigned int sysctl_sched_wakeup_burst_ns		= 1000000UL;
+
 /*
  * SCHED_OTHER wake-up granularity.
  *
@@ -7800,7 +7802,7 @@ pick_next_task_fair(struct rq *rq, struct task_struct *prev, struct rq_flags *rf
 	int new_tasks;
 
 again:
-	if (!sched_fair_runnable(rq))
+	if (unlikely(!sched_fair_runnable(rq)))
 		goto idle;
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
