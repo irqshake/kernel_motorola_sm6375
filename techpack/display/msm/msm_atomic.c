@@ -479,12 +479,15 @@ int msm_atomic_prepare_fb(struct drm_plane *plane,
 	return msm_framebuffer_prepare(new_state->fb, kms->aspace);
 }
 
-static void complete_commit_cleanup(struct msm_commit *c)
+static void complete_commit_cleanup(struct work_struct *work)
 {
-	struct msm_kms_state *state = container_of(c, typeof(*state), commit);
-	struct drm_atomic_state *s = &state->base;
+	struct msm_commit *c =
+		container_of(work, struct msm_commit, cleanup_work);
+	struct msm_kms_state *kstate =
+		container_of(c, struct msm_kms_state, commit);
+	struct drm_atomic_state *state = &kstate->base;
 
-	drm_atomic_state_put(s);
+	drm_atomic_state_put(state);
 }
 
 /* The (potentially) asynchronous part of the commit.  At this point
@@ -540,7 +543,7 @@ static void _msm_drm_commit_work_cb(struct kthread_work *work)
 	complete_commit(commit);
 	SDE_ATRACE_END("complete_commit");
 
-	complete_commit_cleanup(commit);
+	queue_work(system_unbound_wq, &commit->cleanup_work);
 }
 
 /* Start display thread function */
@@ -596,7 +599,7 @@ static void msm_atomic_commit_dispatch(struct drm_device *dev,
 		 * ensure that SW and HW state don't get out of sync.
 		 */
 		complete_commit(commit);
-		complete_commit_cleanup(commit);
+		queue_work(system_unbound_wq, &commit->cleanup_work);
 	} else if (!nonblock) {
 		kthread_flush_work(&commit->commit_work);
 	}
@@ -784,6 +787,7 @@ struct drm_atomic_state *msm_atomic_state_alloc(struct drm_device *dev)
 
 init_commit_work:
 	kthread_init_work(&state->commit.commit_work, _msm_drm_commit_work_cb);
+	INIT_WORK(&state->commit.cleanup_work, complete_commit_cleanup);
 	return &state->base;
 }
 

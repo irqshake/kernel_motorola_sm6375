@@ -155,6 +155,7 @@ struct msm_commit {
 	uint32_t crtc_mask;
 	uint32_t plane_mask;
 	struct kthread_work commit_work;
+	struct work_struct cleanup_work;
 };
 
 /**
