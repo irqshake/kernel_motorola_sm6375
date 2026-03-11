@@ -1828,6 +1828,12 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
+	down_write(&zram->dev_lock);
+	if (init_done(zram)) {
+		up_write(&zram->dev_lock);
+		return -EBUSY;
+	}
+
 	/* Lookup priority by algorithm name */
 	if (algo) {
 		s32 p;
@@ -1844,10 +1850,13 @@ static ssize_t algorithm_params_store(struct device *dev,
 		}
 	}
 
-	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS)
+	if (prio < ZRAM_PRIMARY_COMP || prio >= ZRAM_MAX_COMPS) {
+		up_write(&zram->dev_lock);
 		return -EINVAL;
+	}
 
 	ret = comp_params_store(zram, prio, level, dict_path, &deflate_params);
+	up_write(&zram->dev_lock);
 	return ret ? ret : len;
 }
 
