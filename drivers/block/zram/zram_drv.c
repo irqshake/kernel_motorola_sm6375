@@ -2228,6 +2228,8 @@ static int read_from_zspool_raw(struct zram *zram, struct page *page, u32 index)
 	zs_obj_read_end(zram->mem_pool, handle, size, src);
 	zcomp_stream_put(zstrm);
 
+	zero_user(page, size, PAGE_SIZE - size);
+
 	return 0;
 }
 #endif
