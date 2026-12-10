@@ -41,6 +41,9 @@ AFLAGS_head.o += -I$(objtree)/$(obj) -DBOOTLOADER
 $(obj)/head.o: $(obj)/sizes.h
 
 CFLAGS_misc.o += -I$(objtree)/$(obj)
+# misc.c includes decompress_unlz4.c, which builds the vendored LZ4
+# sources; they include a few ISO C headers -nostdinc drops.
+CFLAGS_misc.o += -I$(srctree)/lib/lz4/freestanding
 $(obj)/misc.o: $(obj)/sizes.h
 
 $(obj)/firmware.o: $(obj)/firmware.c
