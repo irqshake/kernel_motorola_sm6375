@@ -283,7 +283,7 @@ static inline void count_swpout_vm_event(struct page *page)
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 	if (unlikely(PageTransHuge(page)))
 		count_vm_event(THP_SWPOUT);
-	count_mthp_stat(folio_order(page_folio(page)), MTHP_STAT_ANON_SWPOUT);
+	count_mthp_stat(folio_order(page_folio(page)), MTHP_STAT_SWPOUT);
 #endif
 	count_vm_events(PSWPOUT, hpage_nr_pages(page));
 }
