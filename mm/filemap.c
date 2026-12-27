@@ -3242,6 +3242,30 @@ out_retry:
 }
 EXPORT_SYMBOL(filemap_fault);
 
+static bool filemap_map_pmd(struct vm_fault *vmf, struct folio *folio,
+		pgoff_t start)
+{
+	/* Huge page is mapped? No need to proceed. */
+	if (pmd_trans_huge(*vmf->pmd)) {
+		folio_unlock(folio);
+		folio_put(folio);
+		return true;
+	}
+
+	if (pmd_none(*vmf->pmd) && folio_test_pmd_mappable(folio)) {
+		struct page *page = folio_file_page(folio, start);
+		vm_fault_t ret = do_set_pmd(vmf, page);
+
+		if (!ret) {
+			/* The page is mapped successfully, reference consumed. */
+			folio_unlock(folio);
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void filemap_map_pages(struct vm_fault *vmf,
 		pgoff_t start_pgoff, pgoff_t end_pgoff)
 {
@@ -3282,6 +3306,9 @@ void filemap_map_pages(struct vm_fault *vmf,
 			folio_unlock(folio);
 			goto skip;
 		}
+
+		if (filemap_map_pmd(vmf, folio, xas.xa_index))
+			break;
 
 again:
 		max_idx = DIV_ROUND_UP(i_size_read(mapping->host), PAGE_SIZE);

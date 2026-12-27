@@ -3509,8 +3509,9 @@ static void deposit_prealloc_pte(struct vm_fault *vmf)
 	vmf->prealloc_pte = NULL;
 }
 
-static vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
+vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
 {
+	struct folio *folio = page_folio(page);
 	struct vm_area_struct *vma = vmf->vma;
 	bool write = vmf->flags & FAULT_FLAG_WRITE;
 	unsigned long haddr = vmf->address & HPAGE_PMD_MASK;
@@ -3522,7 +3523,9 @@ static vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
 		return VM_FAULT_FALLBACK;
 
 	ret = VM_FAULT_FALLBACK;
-	page = compound_head(page);
+	if (folio_order(folio) != HPAGE_PMD_ORDER)
+		return ret;
+	page = &folio->page;
 
 	/*
 	 * Archs like ppc64 need additonal space to store information
@@ -3566,10 +3569,9 @@ out:
 	return ret;
 }
 #else
-static vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
+vm_fault_t do_set_pmd(struct vm_fault *vmf, struct page *page)
 {
-	BUILD_BUG();
-	return 0;
+	return VM_FAULT_FALLBACK;
 }
 #endif
 
