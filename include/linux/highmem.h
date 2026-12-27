@@ -96,7 +96,7 @@ static inline void *kmap_local_folio(struct folio *folio, size_t offset)
 	return page_address(&folio->page) + offset;
 }
 
-static inline void __kunmap_local(void *addr)
+static inline void __kunmap_local(const void *addr)
 {
 #ifdef ARCH_HAS_FLUSH_ON_KUNMAP
 	kunmap_flush_on_unmap(addr);
