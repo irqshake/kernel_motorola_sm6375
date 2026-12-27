@@ -96,7 +96,7 @@ static void slot_unlock(struct zram *zram, unsigned long index)
 {
 	unsigned long *lock = &zram->table[index].__lock;
 
-	mutex_release(&zram->table_lock_map, _RET_IP_);
+	mutex_release(&zram->table_lock_map, 1, _RET_IP_);
 	clear_and_wake_up_bit(ZRAM_ENTRY_LOCK_BIT, lock);
 }
 
