@@ -5,7 +5,7 @@ ccflags-y += -O3
 # with a later release rather than patch them further.  The three entry point
 # files include them.  freestanding/ supplies the ISO C headers upstream
 # includes that -nostdinc does not provide.
-ccflags-y += -I $(src)/freestanding
+ccflags-y += -I $(srctree)/$(src)/freestanding
 
 obj-$(CONFIG_LZ4_COMPRESS)	+= lz4_compress.o
 obj-$(CONFIG_LZ4HC_COMPRESS)	+= lz4hc_compress.o
