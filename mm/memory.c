@@ -3230,6 +3230,7 @@ static struct folio *alloc_anon_folio(struct vm_fault *vmf)
 			clear_huge_page(&folio->page, vmf->address, 1 << order);
 			return folio;
 		}
+		count_mthp_stat(order, MTHP_STAT_ANON_FAULT_FALLBACK);
 		order = next_order(&orders, order);
 	}
 
@@ -3312,8 +3313,12 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	addr = ALIGN_DOWN(vmf->address, nr_pages * PAGE_SIZE);
 
 	if (mem_cgroup_try_charge_delay(page, vma->vm_mm, GFP_KERNEL, &memcg,
-					compound))
+					compound)) {
+		if (compound)
+			count_mthp_stat(folio_order(folio),
+					MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
 		goto oom_free_page;
+	}
 
 	/*
 	 * The memory barrier inside __SetPageUptodate makes sure that
@@ -3346,6 +3351,9 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 
 	folio_ref_add(folio, nr_pages - 1);
 	add_mm_counter(vma->vm_mm, MM_ANONPAGES, nr_pages);
+#ifdef CONFIG_TRANSPARENT_HUGEPAGE
+	count_mthp_stat(folio_order(folio), MTHP_STAT_ANON_FAULT_ALLOC);
+#endif
 	folio_add_new_anon_rmap(folio, vma, addr);
 	mem_cgroup_commit_charge(page, memcg, false, compound);
 	folio_add_lru_vma(folio, vma);
