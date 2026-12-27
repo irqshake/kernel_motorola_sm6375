@@ -1449,7 +1449,7 @@ repeat:
 	 * without triggering direct reclaim.  If allocation failed, inplace
 	 * file-backed folios will be used instead.
 	 */
-	if (folio->private == (void *)Z_EROFS_PREALLOCATED_PAGE) {
+	if (folio->private == Z_EROFS_PREALLOCATED_PAGE) {
 		tocache = true;
 		goto out_tocache;
 	}
@@ -1477,7 +1477,7 @@ repeat:
 			/* compressed_bvecs[] already takes a ref before */
 			folio_put(folio);
 		}
-		if (likely(folio->private == pcl))  {
+		if (likely(folio_get_private(folio) == pcl))  {
 			/* don't submit cache I/Os again if already uptodate */
 			if (folio_test_uptodate(folio)) {
 				folio_unlock(folio);
@@ -1516,7 +1516,7 @@ out_tocache:
 	if (!tocache || bs != PAGE_SIZE ||
 	    filemap_add_folio(mc, folio, pcl->obj.index + nr, gfp)) {
 		/* turn into a temporary shortlived folio (1 ref) */
-		folio->private = (void *)Z_EROFS_SHORTLIVED_PAGE;
+		folio->private = Z_EROFS_SHORTLIVED_PAGE;
 		return;
 	}
 	folio_attach_private(folio, pcl);
@@ -1844,7 +1844,7 @@ static void z_erofs_vle_normalaccess_readahead(struct readahead_control *rac)
 	trace_erofs_readpages(inode, readahead_index(rac), nr_folios, false);
 
 	while ((folio = readahead_folio(rac))) {
-		folio->private = head;
+		folio->private = (unsigned long)head;
 		head = folio;
 	}
 
