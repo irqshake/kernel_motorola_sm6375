@@ -137,7 +137,7 @@ struct bio_post_read_ctx {
 static void f2fs_finish_large_folio(struct folio *folio,
 				    unsigned int nr_pages, bool err)
 {
-	struct f2fs_folio_state *ffs = folio->private;
+	struct f2fs_folio_state *ffs = folio_get_private(folio);
 	unsigned long flags;
 	bool finished;
 
@@ -2440,7 +2440,7 @@ out:
 
 static struct f2fs_folio_state *ffs_find_or_alloc(struct folio *folio)
 {
-	struct f2fs_folio_state *ffs = folio->private;
+	struct f2fs_folio_state *ffs = folio_get_private(folio);
 
 	if (ffs)
 		return ffs;
