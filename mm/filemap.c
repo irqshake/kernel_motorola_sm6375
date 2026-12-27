@@ -873,6 +873,21 @@ void replace_page_cache_page(struct page *old, struct page *new)
 }
 EXPORT_SYMBOL_GPL(replace_page_cache_page);
 
+static unsigned int xas_entry_order(const struct xa_state *xas)
+{
+	const struct xa_node *node = xas->xa_node;
+	unsigned int order = 0;
+
+	if (!node)
+		return 0;
+
+	while (xas->xa_offset + (1UL << order) < XA_CHUNK_SIZE &&
+	       xa_is_sibling(node->slots[xas->xa_offset + (1UL << order)]))
+		order++;
+
+	return order + node->shift;
+}
+
 noinline int __filemap_add_folio(struct address_space *mapping,
 		struct folio *folio, pgoff_t index, gfp_t gfp, void **shadowp)
 {
@@ -906,17 +921,23 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 	do {
 		unsigned int order = xa_get_order(xas.xa, xas.xa_index);
 		void *entry, *old = NULL;
+		unsigned long replaced = 0;
 
 		if (order > folio_order(folio))
 			xas_split_alloc(&xas, xa_load(xas.xa, xas.xa_index),
 					order, gfp);
 		xas_lock_irq(&xas);
 		xas_for_each_conflict(&xas, entry) {
+			unsigned long slots = 1UL << xas_entry_order(&xas);
+
 			old = entry;
 			if (!xa_is_value(entry)) {
 				xas_set_err(&xas, -EEXIST);
 				goto unlock;
 			}
+			if (slots > nr)
+				slots = nr;
+			replaced += slots;
 		}
 
 		if (old) {
@@ -937,7 +958,7 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 			goto unlock;
 
 		if (old)
-			mapping->nrexceptional--;
+			mapping->nrexceptional -= replaced;
 		mapping->nrpages += nr;
 
 		/* hugetlb pages do not participate in page cache accounting */
