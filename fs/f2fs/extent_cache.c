@@ -166,7 +166,7 @@ lookup_neighbors:
 }
 
 bool f2fs_check_rb_tree_consistence(struct f2fs_sb_info *sbi,
-						struct rb_root_cached *root)
+				struct rb_root_cached *root)
 {
 #ifdef CONFIG_F2FS_CHECK_FS
 	struct rb_node *cur = rb_first_cached(root), *next;
@@ -189,7 +189,6 @@ bool f2fs_check_rb_tree_consistence(struct f2fs_sb_info *sbi,
 				  next_re->ofs, next_re->len);
 			return false;
 		}
-
 		cur = next;
 	}
 #endif
