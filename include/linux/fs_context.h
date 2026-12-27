@@ -166,6 +166,11 @@ extern int get_tree_keyed(struct fs_context *fc,
 					   struct fs_context *fc),
 			 void *key);
 
+#define GET_TREE_BDEV_QUIET_LOOKUP		0x0001
+int get_tree_bdev_flags(struct fs_context *fc,
+		int (*fill_super)(struct super_block *sb,
+				  struct fs_context *fc), unsigned int flags);
+
 extern int get_tree_bdev(struct fs_context *fc,
 			       int (*fill_super)(struct super_block *sb,
 						 struct fs_context *fc));
@@ -217,6 +222,7 @@ void logfc(struct fs_context *fc, const char *fmt, ...);
  * enabled the facility.
  */
 #define errorf(fc, fmt, ...) ({ logfc(fc, "e "fmt, ## __VA_ARGS__); })
+#define errorfc(fc, fmt, ...) errorf(fc, fmt, ## __VA_ARGS__)
 
 /**
  * invalf - Store supplementary invalid argument error message
