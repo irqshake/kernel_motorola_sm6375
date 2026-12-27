@@ -158,8 +158,9 @@ static void zbud_zpool_destroy(void *pool)
 }
 
 static int zbud_zpool_malloc(void *pool, size_t size, gfp_t gfp,
-			unsigned long *handle)
+			unsigned long *handle, const int nid)
 {
+	(void)nid;
 	return zbud_alloc(pool, size, gfp, handle);
 }
 static void zbud_zpool_free(void *pool, unsigned long handle)

@@ -1442,8 +1442,9 @@ static void z3fold_zpool_destroy(void *pool)
 }
 
 static int z3fold_zpool_malloc(void *pool, size_t size, gfp_t gfp,
-			unsigned long *handle)
+			unsigned long *handle, const int nid)
 {
+	(void)nid;
 	return z3fold_alloc(pool, size, gfp, handle);
 }
 static void z3fold_zpool_free(void *pool, unsigned long handle)
