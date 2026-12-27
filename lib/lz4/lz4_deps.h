@@ -5,10 +5,10 @@
  *
  * Build environment for the vendored upstream LZ4 sources.
  *
- * upstream/ is LZ4 v1.11.1, plus four commits from upstream's dev branch
- * not yet in a release: 3d5c81017890, 6f4ce6b867f6, e04b4e2a86fa and
- * 8ea12870852f.  Replace it with a later release rather than patch it.  The
- * three entry point files include this header first.
+ * upstream/ is LZ4 v1.12.0, copied unmodified from the v1.12.0 release tag
+ * (commit 36f36d0f3e59668936da3d2b3a48e85cd1613062).  Replace it with a later
+ * release rather than patch it.  The three entry point files include this
+ * header first.
  */
 
 #ifndef __LZ4_DEPS_H__
@@ -73,6 +73,12 @@ static void LZ4_free(void *p) { }
  */
 #define LZ4_DISABLE_DEPRECATE_WARNINGS 1
 
+/* The kernel removed the deprecated LZ4_decompress_fast*() API.  Define
+ * upstream's switch so those implementations, LZ4_uncompress() and
+ * LZ4_decompress_fast_withPrefix64k(), are not compiled.
+ */
+#define LZ4_STATIC_LINKING_ONLY_DISABLE_DECOMPRESS_FAST 1
+
 /* Rename upstream's entry points out of the way; four of them take a
  * trailing wrkmem argument in the kernel.
  */
@@ -96,24 +102,6 @@ static void LZ4_free(void *p) { }
 #define LZ4_compress_HC_continue	__lz4_compress_HC_continue
 #define LZ4_saveDictHC			__lz4_saveDictHC
 
-/* Upstream declares these bare, so both entry point objects would define
- * them.  Declaring them static first gives them internal linkage (C11
- * 6.2.2p4): this one in lz4.h, the three below in lz4.c.
- */
-static __maybe_unused int LZ4_compress_destSize_extState(void *state, const char *src,
-		char *dst, int *srcSizePtr, int targetDstSize,
-		int acceleration);
-
 #include "upstream/lz4.h"
-
-static __maybe_unused int LZ4_compress_forceExtDict(LZ4_stream_t *LZ4_dict,
-		const char *source, char *dest, int srcSize);
-static __maybe_unused int LZ4_decompress_safe_forceExtDict(const char *source,
-		char *dest,
-		int compressedSize, int maxOutputSize,
-		const void *dictStart, size_t dictSize);
-static __maybe_unused int LZ4_decompress_safe_partial_forceExtDict(const char *source,
-		char *dest, int compressedSize, int targetOutputSize,
-		int dstCapacity, const void *dictStart, size_t dictSize);
 
 #endif /* __LZ4_DEPS_H__ */
