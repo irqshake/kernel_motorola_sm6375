@@ -1234,6 +1234,8 @@ void page_add_new_anon_rmap(struct page *page,
 	}
 	__mod_node_page_state(page_pgdat(page), NR_ANON_MAPPED, nr);
 	__page_set_anon_rmap(page_folio(page), page, vma, address, 1);
+	if (compound)
+		mod_mthp_stat(folio_order(page_folio(page)), MTHP_STAT_NR_ANON, 1);
 }
 
 /**
@@ -1284,6 +1286,7 @@ void folio_add_new_anon_rmap(struct folio *folio, struct vm_area_struct *vma,
 	__mod_node_page_state(page_pgdat(page), NR_ANON_MAPPED, nr);
 	/* Local 5.4 has no PageAnonExclusive flag; omit the exclusive mark. */
 	__page_set_anon_rmap(folio, page, vma, address, 1);
+	mod_mthp_stat(folio_order(folio), MTHP_STAT_NR_ANON, 1);
 }
 
 /**
