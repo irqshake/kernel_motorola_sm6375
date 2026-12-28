@@ -2668,7 +2668,7 @@ static void ttwu_queue(struct task_struct *p, int cpu, int wake_flags)
 
 	if (walt_want_remote_wakeup()) {
 		sched_clock_cpu(cpu); /* Sync clocks across CPUs */
-		__ttwu_queue_remote(p, cpu, wake_flags);
+		__ttwu_queue_wakelist(p, cpu, wake_flags);
 		return;
 	}
 #endif

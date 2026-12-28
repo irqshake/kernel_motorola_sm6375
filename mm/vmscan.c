@@ -236,6 +236,9 @@ static DEFINE_SPINLOCK(shrinker_lock);
 static DEFINE_RWLOCK(shrinker_rwlock);
 
 #ifdef CONFIG_MEMCG
+/* Protects shrinker_idr and memcg shrinker registration */
+static DECLARE_RWSEM(shrinker_memcg_rwsem);
+
 /*
  * We allow subsystems to populate their shrinker-related
  * LRU lists before register_shrinker_prepared() is called
@@ -256,7 +259,7 @@ static int prealloc_memcg_shrinker(struct shrinker *shrinker)
 {
 	int id, ret = -ENOMEM;
 
-	down_write(&shrinker_rwsem);
+	down_write(&shrinker_memcg_rwsem);
 	/* This may call shrinker, so it must use down_read_trylock() */
 	id = idr_alloc(&shrinker_idr, SHRINKER_REGISTERING, 0, 0, GFP_KERNEL);
 	if (id < 0)
@@ -273,7 +276,7 @@ static int prealloc_memcg_shrinker(struct shrinker *shrinker)
 	shrinker->id = id;
 	ret = 0;
 unlock:
-	up_write(&shrinker_rwsem);
+	up_write(&shrinker_memcg_rwsem);
 	return ret;
 }
 
@@ -283,9 +286,9 @@ static void unregister_memcg_shrinker(struct shrinker *shrinker)
 
 	BUG_ON(id < 0);
 
-	down_write(&shrinker_rwsem);
+	down_write(&shrinker_memcg_rwsem);
 	idr_remove(&shrinker_idr, id);
-	up_write(&shrinker_rwsem);
+	up_write(&shrinker_memcg_rwsem);
 }
 
 static bool cgroup_reclaim(struct scan_control *sc)
@@ -672,7 +675,7 @@ static unsigned long shrink_slab_memcg(gfp_t gfp_mask, int nid,
 	if (!mem_cgroup_online(memcg))
 		return 0;
 
-	if (!down_read_trylock(&shrinker_rwsem))
+	if (!down_read_trylock(&shrinker_memcg_rwsem))
 		return 0;
 
 	map = rcu_dereference_protected(memcg->nodeinfo[nid]->shrinker_map,
@@ -727,13 +730,13 @@ static unsigned long shrink_slab_memcg(gfp_t gfp_mask, int nid,
 		}
 		freed += ret;
 
-		if (rwsem_is_contended(&shrinker_rwsem)) {
+		if (rwsem_is_contended(&shrinker_memcg_rwsem)) {
 			freed = freed ? : 1;
 			break;
 		}
 	}
 unlock:
-	up_read(&shrinker_rwsem);
+	up_read(&shrinker_memcg_rwsem);
 	return freed;
 }
 #else /* CONFIG_MEMCG */
