@@ -226,11 +226,7 @@ static struct clk_rcg2 gpu_cc_gx_gfx3d_clk_src = {
 		.vdd_class = &vdd_mx,
 		.num_rate_max = VDD_NUM,
 		.rate_max = (unsigned long[VDD_NUM]) {
-			[VDD_LOWER] = 266000000,
-			[VDD_LOW] = 390000000,
-			[VDD_LOW_L1] = 490000000,
-			[VDD_NOMINAL] = 650000000,
-			[VDD_NOMINAL_L1] = 840000000,
+			[VDD_MIN] = 840000000,
 			[VDD_HIGH_L1] = 900000000},
 	},
 };
@@ -380,11 +376,7 @@ static struct clk_branch gpu_cc_gx_gfx3d_clk = {
 			.vdd_class = &vdd_gx,
 			.num_rate_max = VDD_NUM,
 			.rate_max = (unsigned long[VDD_NUM]) {
-				[VDD_LOWER] = 266000000,
-				[VDD_LOW] = 390000000,
-				[VDD_LOW_L1] = 490000000,
-				[VDD_NOMINAL] = 650000000,
-				[VDD_NOMINAL_L1] = 840000000,
+				[VDD_MIN] = 840000000,
 				[VDD_HIGH_L1] = 900000000},
 		},
 	},
