@@ -3344,6 +3344,14 @@
 #include "blair-usb.dtsi"
 #include "ipcc-test-holi.dtsi"
 
+&S1E_LEVEL {
+	regulator-min-microvolt = <1>;
+};
+
+&S2E_LEVEL {
+	regulator-min-microvolt = <1>;
+};
+
 &L7A {
 	regulator-min-microvolt = <720000>;
 };
