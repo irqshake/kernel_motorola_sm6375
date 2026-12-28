@@ -894,6 +894,7 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 	XA_STATE(xas, &mapping->i_pages, index);
 	int huge = folio_test_hugetlb(folio);
 	struct mem_cgroup *memcg;
+	bool compound;
 	int error;
 	long nr = 1;
 
@@ -902,10 +903,11 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 	VM_BUG_ON_FOLIO(folio_order(folio) < mapping_min_folio_order(mapping),
 			folio);
 	mapping_set_update(&xas, mapping);
+	compound = folio_test_large(folio);
 
 	if (!huge) {
 		error = mem_cgroup_try_charge(&folio->page, current->mm,
-					      gfp, &memcg, false);
+					      gfp, &memcg, compound);
 		if (error)
 			return error;
 		VM_BUG_ON_FOLIO(index & (folio_nr_pages(folio) - 1), folio);
@@ -978,14 +980,14 @@ unlock:
 	}
 
 	if (!huge)
-		mem_cgroup_commit_charge(&folio->page, memcg, false, false);
+		mem_cgroup_commit_charge(&folio->page, memcg, false, compound);
 	trace_mm_filemap_add_to_page_cache(folio);
 	return 0;
 error:
 	folio->mapping = NULL;
 	/* Leave folio->index set: truncation relies upon it */
 	if (!huge)
-		mem_cgroup_cancel_charge(&folio->page, memcg, false);
+		mem_cgroup_cancel_charge(&folio->page, memcg, compound);
 	folio_put_refs(folio, nr);
 	return error;
 }
