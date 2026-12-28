@@ -30,12 +30,50 @@
 #include <linux/module.h>
 #endif
 
+#if !defined(STATIC) && !defined(PREBOOT) && \
+	defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+#include <asm/cpufeature.h>
+#include <asm/simd.h>
+#include "lz4_neon.h"
+
+static bool lz4_neon_usable(const char *source, char *dest,
+			    int compressed_size, int output_size)
+{
+	unsigned long src, dst;
+
+	if (!source || !dest ||
+	    compressed_size <= LZ4_FAST_MARGIN ||
+	    output_size <= LZ4_FAST_MARGIN ||
+	    !system_supports_fpsimd() || !may_use_simd())
+		return false;
+
+	src = (unsigned long)source;
+	dst = (unsigned long)dest;
+
+	/*
+	 * The vector decoder does not handle overlapping buffers.  Compare
+	 * the address difference instead of forming end pointers, so a large
+	 * size cannot wrap the range calculation.
+	 */
+	if (src <= dst)
+		return dst - src >= (unsigned long)compressed_size;
+	return src - dst >= (unsigned long)output_size;
+}
+#endif
+
 static_assert(sizeof(LZ4_streamDecode_t) == LZ4_STREAMDECODE_MINSIZE);
 static_assert(LZ4_STREAMDECODE_MINSIZE == LZ4_MEM_DECOMPRESS);
 
 int LZ4_decompress_safe(const char *source, char *dest, int compressedSize,
 			int maxDecompressedSize)
 {
+#if !defined(STATIC) && !defined(PREBOOT) && \
+	defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+	if (lz4_neon_usable(source, dest, compressedSize,
+			    maxDecompressedSize))
+		return lz4_decompress_neon(source, dest, compressedSize,
+					   maxDecompressedSize);
+#endif
 	return __lz4_decompress_safe(source, dest, compressedSize,
 				     maxDecompressedSize);
 }
