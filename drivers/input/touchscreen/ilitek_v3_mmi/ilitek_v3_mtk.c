@@ -317,10 +317,6 @@ static irqreturn_t ilitek_plat_isr_top_half(int irq, void *dev_id)
 
 static irqreturn_t ilitek_plat_isr_bottom_half(int irq, void *dev_id)
 {
-	if (mutex_is_locked(&ilits->touch_mutex)) {
-		ILI_DBG("touch is locked, ignore\n");
-		return IRQ_HANDLED;
-	}
 	mutex_lock(&ilits->touch_mutex);
 	ili_report_handler();
 	mutex_unlock(&ilits->touch_mutex);
@@ -359,8 +355,10 @@ int ili_irq_register(int type)
 	if (type == IRQF_TRIGGER_RISING)
 		ILI_INFO("IRQ TYPE = IRQF_TRIGGER_RISING\n");
 
-	if (ret != 0)
+	if (ret != 0) {
 		ILI_ERR("Failed to register irq handler, irq = %d, ret = %d\n", ilits->irq_num, ret);
+		return ret;
+	}
 
 	atomic_set(&ilits->irq_stat, ENABLE);
 

@@ -495,18 +495,19 @@ int ili_wq_esd_i2c_check(void)
 
 static void ilitek_tddi_wq_esd_check(struct work_struct *work)
 {
-	if (mutex_is_locked(&ilits->touch_mutex)) {
-		ILI_INFO("touch is locked, ignore\n");
-		return ;
-	}
+	if (!ilits->wq_esd_ctrl)
+		return;
+
 	mutex_lock(&ilits->touch_mutex);
-	if (ilits->esd_recover() < 0) {
+	if (ilits->wq_esd_ctrl && ilits->esd_recover() < 0) {
 		ILI_ERR("SPI ACK failed, doing spi recovery\n");
 		ili_spi_recovery();
 	}
 	mutex_unlock(&ilits->touch_mutex);
 	complete_all(&ilits->esd_done);
-	ili_wq_ctrl(WQ_ESD, ENABLE);
+	if (ilits->wq_esd_ctrl)
+		queue_delayed_work(esd_wq, &esd_work,
+			msecs_to_jiffies(WQ_ESD_DELAY));
 }
 
 static int read_power_status(u8 *buf)
@@ -543,28 +544,37 @@ static void ilitek_tddi_wq_bat_check(struct work_struct *work)
 	u8 str[20] = {0};
 	static int charge_mode;
 
+	if (!ilits->wq_bat_ctrl)
+		return;
+
 	if (read_power_status(str) < 0)
 		ILI_ERR("Read power status failed\n");
 
 	ILI_DBG("Batter Status: %s\n", str);
 
-	if (strstr(str, "Charging") != NULL || strstr(str, "Full") != NULL
-		|| strstr(str, "Fully charged") != NULL) {
-		if (charge_mode != 1) {
-			ILI_DBG("Charging mode\n");
-			if (ili_ic_func_ctrl("plug", DISABLE) < 0) /* plug in */
-				ILI_ERR("Write plug in failed\n");
-			charge_mode = 1;
-		}
-	} else {
-		if (charge_mode != 2) {
-			ILI_DBG("Not charging mode\n");
-			if (ili_ic_func_ctrl("plug", ENABLE) < 0) /* plug out */
-				ILI_ERR("Write plug out failed\n");
-			charge_mode = 2;
+	mutex_lock(&ilits->touch_mutex);
+	if (ilits->wq_bat_ctrl) {
+		if (strstr(str, "Charging") != NULL || strstr(str, "Full") != NULL
+			|| strstr(str, "Fully charged") != NULL) {
+			if (charge_mode != 1) {
+				ILI_DBG("Charging mode\n");
+				if (ili_ic_func_ctrl("plug", DISABLE) < 0) /* plug in */
+					ILI_ERR("Write plug in failed\n");
+				charge_mode = 1;
+			}
+		} else {
+			if (charge_mode != 2) {
+				ILI_DBG("Not charging mode\n");
+				if (ili_ic_func_ctrl("plug", ENABLE) < 0) /* plug out */
+					ILI_ERR("Write plug out failed\n");
+				charge_mode = 2;
+			}
 		}
 	}
-	ili_wq_ctrl(WQ_BAT, ENABLE);
+	mutex_unlock(&ilits->touch_mutex);
+	if (ilits->wq_bat_ctrl)
+		queue_delayed_work(bat_wq, &bat_work,
+			msecs_to_jiffies(WQ_BAT_DELAY));
 }
 
 void ili_wq_ctrl(int type, int ctrl)
@@ -582,8 +592,7 @@ void ili_wq_ctrl(int type, int ctrl)
 				if (!queue_delayed_work(esd_wq, &esd_work, msecs_to_jiffies(WQ_ESD_DELAY)))
 					ILI_DBG("esd check was already on queue\n");
 			} else {
-				cancel_delayed_work_sync(&esd_work);
-				flush_workqueue(esd_wq);
+				cancel_delayed_work(&esd_work);
 				ILI_DBG("cancel esd wq\n");
 			}
 		}
@@ -600,8 +609,7 @@ void ili_wq_ctrl(int type, int ctrl)
 				if (!queue_delayed_work(bat_wq, &bat_work, msecs_to_jiffies(WQ_BAT_DELAY)))
 					ILI_DBG("bat check was already on queue\n");
 			} else {
-				cancel_delayed_work_sync(&bat_work);
-				flush_workqueue(bat_wq);
+				cancel_delayed_work(&bat_work);
 				ILI_DBG("cancel bat wq\n");
 			}
 		}
