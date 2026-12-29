@@ -174,7 +174,7 @@ static ssize_t signalfd_dequeue(struct signalfd_ctx *ctx, kernel_siginfo_t *info
 
 	add_wait_queue(&current->sighand->signalfd_wqh, &wait);
 	for (;;) {
-		set_current_state(TASK_INTERRUPTIBLE);
+		set_current_state(TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 		ret = dequeue_signal(current, &ctx->sigmask, info);
 		if (ret != 0)
 			break;
