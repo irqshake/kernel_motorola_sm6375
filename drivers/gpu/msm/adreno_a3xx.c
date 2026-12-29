@@ -15,6 +15,7 @@
 #include "adreno_pm4types.h"
 #include "adreno_snapshot.h"
 #include "adreno_trace.h"
+#include "kgsl_trace.h"
 
 /*
  * Define registers for a3xx that contain addresses used by the
@@ -616,7 +617,6 @@ static int a3xx_send_me_init(struct adreno_device *adreno_dev,
 		struct kgsl_device *device = KGSL_DEVICE(adreno_dev);
 
 		dev_err(device->dev, "CP initialization failed to idle\n");
-		kgsl_device_snapshot(device, NULL, false);
 	}
 
 	return ret;
@@ -1257,7 +1257,6 @@ const struct adreno_gpudev adreno_a3xx_gpudev = {
 	.init = a3xx_init,
 	.microcode_read = a3xx_microcode_read,
 	.start = a3xx_start,
-	.snapshot = a3xx_snapshot,
 #ifdef CONFIG_QCOM_KGSL_CORESIGHT
 	.coresight = {&a3xx_coresight},
 #endif
