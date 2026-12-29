@@ -1844,6 +1844,7 @@ static int __cam_isp_ctx_notify_sof_in_activated_state(
 	struct cam_req_mgr_trigger_notify  notify;
 	struct cam_context *ctx = ctx_isp->base;
 	struct cam_ctx_request  *req;
+	struct cam_ctx_request  *bubble_req = NULL;
 	struct cam_isp_ctx_req  *req_isp;
 	struct cam_hw_cmd_args   hw_cmd_args;
 	struct cam_isp_hw_cmd_args  isp_hw_cmd_args;
@@ -1876,12 +1877,40 @@ static int __cam_isp_ctx_notify_sof_in_activated_state(
 			goto notify_only;
 		}
 
-		req = list_first_entry(&ctx->active_req_list,
-			struct cam_ctx_request, list);
+		/*
+		 * Find the first request in the active list that has bubble_detected
+		 * set. Non-bubble requests ahead of it are still awaiting buf_done
+		 * and must not be mistaken for the bubble target.
+		 */
+		list_for_each_entry(req, &ctx->active_req_list, list) {
+			req_isp = (struct cam_isp_ctx_req *) req->req_priv;
+			if (req_isp->bubble_detected) {
+				bubble_req = req;
+				break;
+			}
+			CAM_DBG(CAM_ISP,
+				"ctx:%d non-bubble active req:%llu awaiting buf_done, skipping for bubble check",
+				ctx->ctx_id, req->request_id);
+		}
+
+		if (!bubble_req) {
+			/*
+			 * process_bubble is set but no request with bubble_detected
+			 * exists in the active list. This is a stale flag, clear it
+			 * and fall through to notify CRM normally.
+			 */
+			CAM_WARN(CAM_ISP,
+				"ctx:%d process_bubble set but no bubble req in active list, clearing",
+				ctx->ctx_id);
+			atomic_set(&ctx_isp->process_bubble, 0);
+			ctx_isp->bubble_frame_cnt = 0;
+			goto notify_only;
+		}
+
+		req = bubble_req;
 		req_isp = (struct cam_isp_ctx_req *) req->req_priv;
 
-		if (ctx_isp->bubble_frame_cnt >= 1 &&
-			req_isp->bubble_detected) {
+		if (ctx_isp->bubble_frame_cnt >= 1) {
 			hw_cmd_args.ctxt_to_hw_map = ctx_isp->hw_ctx;
 			hw_cmd_args.cmd_type = CAM_HW_MGR_CMD_INTERNAL;
 			isp_hw_cmd_args.cmd_type =
@@ -1922,15 +1951,12 @@ static int __cam_isp_ctx_notify_sof_in_activated_state(
 					req->request_id,
 					ctx_isp->active_req_cnt, ctx->ctx_id);
 			}
-		} else if (req_isp->bubble_detected) {
+		} else {
 			ctx_isp->bubble_frame_cnt++;
 			CAM_DBG(CAM_ISP,
 				"Waiting on bufdone for bubble req: %lld, since frame_cnt = %lld",
 				req->request_id,
 				ctx_isp->bubble_frame_cnt);
-		} else {
-			CAM_DBG(CAM_ISP, "Delayed bufdone for req: %lld",
-				req->request_id);
 		}
 	}
 
