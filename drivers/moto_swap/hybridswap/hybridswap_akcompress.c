@@ -314,8 +314,8 @@ static inline void akcompressd_try_to_sleep(wait_queue_head_t *waitq)
 {
 	DEFINE_WAIT(wait);
 
-	prepare_to_wait(waitq, &wait, TASK_INTERRUPTIBLE);
-	freezable_schedule();
+	prepare_to_wait(waitq, &wait, TASK_INTERRUPTIBLE|TASK_FREEZABLE);
+	schedule();
 	finish_wait(waitq, &wait);
 }
 

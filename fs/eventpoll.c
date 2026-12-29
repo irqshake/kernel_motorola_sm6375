@@ -1925,7 +1925,7 @@ fetch_events:
 		 * the same lock on wakeup ep_poll_callback() side, so it
 		 * is safe to avoid an explicit barrier.
 		 */
-		__set_current_state(TASK_INTERRUPTIBLE);
+		__set_current_state(TASK_INTERRUPTIBLE | TASK_FREEZABLE);
 
 		/*
 		 * Do the final check under the lock. ep_scan_ready_list()
@@ -1944,8 +1944,8 @@ fetch_events:
 		write_unlock_irq(&ep->lock);
 
 		if (!eavail && !res)
-			timed_out = !freezable_schedule_hrtimeout_range(to, slack,
-									HRTIMER_MODE_ABS);
+			timed_out = !schedule_hrtimeout_range(to, slack,
+							     HRTIMER_MODE_ABS);
 
 		/*
 		 * We were woken up, thus go and try to harvest some events.

@@ -275,7 +275,7 @@ unsigned long get_wchan(struct task_struct *p)
 {
 	struct stackframe frame;
 	int count = 0;
-	if (!p || p == current || p->state == TASK_RUNNING)
+	if (!p || p == current || READ_ONCE(p->__state) == TASK_RUNNING)
 		return 0;
 
 	frame.fp = thread_saved_fp(p);

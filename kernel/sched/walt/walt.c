@@ -573,7 +573,7 @@ static inline u64 freq_policy_load(struct rq *rq)
 		load = rq->wrq.prev_runnable_sum +
 					rq->wrq.grp_time.prev_runnable_sum;
 
-	if (cpu_ksoftirqd && cpu_ksoftirqd->state == TASK_RUNNING)
+	if (cpu_ksoftirqd && READ_ONCE(cpu_ksoftirqd->__state) == TASK_RUNNING)
 		load = max_t(u64, load, task_load(cpu_ksoftirqd));
 
 	tt_load = top_task_load(rq);
@@ -971,12 +971,12 @@ void fixup_busy_time(struct task_struct *p, int new_cpu)
 	u64 *src_nt_prev_runnable_sum, *dst_nt_prev_runnable_sum;
 	bool new_task;
 	struct walt_related_thread_group *grp;
-	long pstate;
+	unsigned int pstate;
 
-	if (!p->on_rq && p->state != TASK_WAKING)
+	if (!p->on_rq && READ_ONCE(p->__state) != TASK_WAKING)
 		return;
 
-	pstate = p->state;
+	pstate = READ_ONCE(p->__state);
 
 	if (pstate == TASK_WAKING)
 		double_rq_lock(src_rq, dest_rq);
@@ -2178,7 +2178,7 @@ void walt_update_task_ravg(struct task_struct *p, struct rq *rq, int event,
 	update_task_demand(p, rq, event, wallclock);
 	update_cpu_busy_time(p, rq, event, wallclock, irqtime);
 	update_task_pred_demand(rq, p, event);
-	if (event == PUT_PREV_TASK && p->state)
+	if (event == PUT_PREV_TASK && READ_ONCE(p->__state))
 		p->wts.iowaited = p->in_iowait;
 
 	trace_sched_update_task_ravg(p, rq, event, wallclock, irqtime,

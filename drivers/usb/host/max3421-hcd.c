@@ -1146,7 +1146,7 @@ max3421_irq_handler(int irq, void *dev_id)
 	struct max3421_hcd *max3421_hcd = hcd_to_max3421(hcd);
 
 	if (max3421_hcd->spi_thread &&
-	    max3421_hcd->spi_thread->state != TASK_RUNNING)
+	    READ_ONCE(max3421_hcd->spi_thread->__state) != TASK_RUNNING)
 		wake_up_process(max3421_hcd->spi_thread);
 	if (!test_and_set_bit(ENABLE_IRQ, &max3421_hcd->todo))
 		disable_irq_nosync(spi->irq);

@@ -1977,7 +1977,7 @@ signed long __sched schedule_timeout(signed long timeout)
 			printk(KERN_ERR "schedule_timeout: wrong timeout "
 				"value %lx\n", timeout);
 			dump_stack();
-			current->state = TASK_RUNNING;
+			WRITE_ONCE(current->__state, TASK_RUNNING);
 			goto out;
 		}
 	}

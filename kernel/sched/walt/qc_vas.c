@@ -184,7 +184,7 @@ void check_for_migration(struct rq *rq, struct task_struct *p)
 	int ret;
 
 	if (rq->misfit_task_load) {
-		if (rq->curr->state != TASK_RUNNING ||
+		if (READ_ONCE(rq->curr->__state) != TASK_RUNNING ||
 		    rq->curr->nr_cpus_allowed == 1)
 			return;
 

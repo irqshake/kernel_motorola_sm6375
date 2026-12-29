@@ -2538,7 +2538,7 @@ pfm_task_incompatible(pfm_context_t *ctx, struct task_struct *task)
 	if (task == current) return 0;
 
 	if (!task_is_stopped_or_traced(task)) {
-		DPRINT(("cannot attach to non-stopped task [%d] state=%ld\n", task_pid_nr(task), task->state));
+		DPRINT(("cannot attach to non-stopped task [%d] state=%u\n", task_pid_nr(task), READ_ONCE(task->__state)));
 		return -EBUSY;
 	}
 	/*
@@ -4614,11 +4614,11 @@ recheck:
 		return 0;
 	}
 
-	DPRINT(("context %d state=%d [%d] task_state=%ld must_stop=%d\n",
+	DPRINT(("context %d state=%d [%d] task_state=%u must_stop=%d\n",
 		ctx->ctx_fd,
 		state,
 		task_pid_nr(task),
-		task->state, PFM_CMD_STOPPED(cmd)));
+		READ_ONCE(task->__state), PFM_CMD_STOPPED(cmd)));
 
 	/*
 	 * self-monitoring always ok.
