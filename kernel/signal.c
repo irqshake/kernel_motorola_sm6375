@@ -1211,7 +1211,7 @@ static inline bool has_si_pid_and_uid(struct kernel_siginfo *info)
 	return ret;
 }
 
-static int send_signal_locked(int sig, struct kernel_siginfo *info, struct task_struct *t,
+int send_signal_locked(int sig, struct kernel_siginfo *info, struct task_struct *t,
 			enum pid_type type)
 {
 	/* Should SIGKILL or SIGSTOP be received by a pid namespace init? */
