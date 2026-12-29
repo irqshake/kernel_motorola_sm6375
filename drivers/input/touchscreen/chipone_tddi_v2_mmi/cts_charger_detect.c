@@ -271,12 +271,12 @@ static int start_charger_detect(struct cts_charger_detect_data *cd_data)
 
 #ifdef CFG_CTS_CHARGER_DETECT_PSY_POLL
     if (cd_data->type == CTS_CHGR_DET_TYPE_POLL_PSP) {
+        cd_data->running = true;
         if (!queue_delayed_work(cd_data->cts_data->workqueue,
         &cd_data->psp_poll_work,
         msecs_to_jiffies(cd_data->psp_poll_interval))) {
             cts_warn("Queue detect work while already on the queue");
         }
-        cd_data->running = true;
 
         return 0;
     }
@@ -309,10 +309,9 @@ static int stop_charger_detect(struct cts_charger_detect_data *cd_data)
 
 #ifdef CFG_CTS_CHARGER_DETECT_PSY_POLL
     if (cd_data->type == CTS_CHGR_DET_TYPE_POLL_PSP) {
-        if (!cancel_delayed_work_sync(&cd_data->psp_poll_work))
-            cts_warn("Cancel poll psp work while NOT pending");
-
         cd_data->running = false;
+        if (!cancel_delayed_work(&cd_data->psp_poll_work))
+            cts_warn("Cancel poll psp work while NOT pending");
 
         return 0;
     }
@@ -429,7 +428,16 @@ static void set_dev_charger_state_work(struct work_struct *work)
     cd_data = container_of(work, struct cts_charger_detect_data,
             set_charger_state_work);
 
+    if (!cd_data->running ||
+            !cts_is_device_enabled(&cd_data->cts_data->cts_dev))
+        return;
+
     cts_lock_device(&cd_data->cts_data->cts_dev);
+    if (!cd_data->running ||
+            !cts_is_device_enabled(&cd_data->cts_data->cts_dev)) {
+        cts_unlock_device(&cd_data->cts_data->cts_dev);
+        return;
+    }
     ret = cts_set_dev_charger_attached(&cd_data->cts_data->cts_dev,
             cd_data->state);
     cts_unlock_device(&cd_data->cts_data->cts_dev);
@@ -501,9 +509,16 @@ static void poll_psp_work(struct work_struct *work)
     cd_data = container_of(to_delayed_work(work),
         struct cts_charger_detect_data, psp_poll_work);
 
+    if (!cd_data->running)
+        return;
+
     prev_state = cd_data->state;
 
     ret = get_charger_state(cd_data);
+    if (!cd_data->running) {
+        cd_data->state = prev_state;
+        return;
+    }
     if (ret < 0) {
         cts_err("Get state failed %d", ret);
     } else {
@@ -518,6 +533,9 @@ static void poll_psp_work(struct work_struct *work)
             }
         }
     }
+
+    if (!cd_data->running)
+        return;
 
     if (!queue_delayed_work(cd_data->cts_data->workqueue,
         &cd_data->psp_poll_work,

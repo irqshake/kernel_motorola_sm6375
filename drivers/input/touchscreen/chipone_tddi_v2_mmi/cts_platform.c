@@ -1163,7 +1163,7 @@ int cts_plat_process_touch_msg(struct cts_platform_data *pdata,
                     &pdata->touch_event_timeout_work, msecs_to_jiffies(100));
         }
     } else {
-        cancel_delayed_work_sync(&pdata->touch_event_timeout_work);
+        cancel_delayed_work(&pdata->touch_event_timeout_work);
     }
 #endif
 

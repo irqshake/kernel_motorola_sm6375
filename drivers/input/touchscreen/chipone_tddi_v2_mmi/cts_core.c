@@ -1996,10 +1996,6 @@ int cts_stop_device(struct cts_device *cts_dev)
     } else
         cts_info("None IRQ work is pending");
 #endif
-    cts_info("Flush workqueue...");
-    if (!cts_dev->rtdata.update_work_run)
-        flush_workqueue(cts_data->workqueue);
-
     ret = cts_plat_release_all_touch(cts_dev->pdata);
     if (ret) {
         cts_err("Release all touch failed %d", ret);
@@ -2066,8 +2062,6 @@ int cts_stop_device_esdrecover(struct cts_device *cts_dev)
     }
 
     cts_dev->enabled = false;
-
-    flush_workqueue(cts_data->workqueue);
 
     ret = cts_plat_release_all_touch(cts_dev->pdata);
     if (ret) {
@@ -2347,16 +2341,23 @@ int cts_set_int_data_method(struct cts_device *cts_dev, u8 method)
 static void cts_esd_protection_work(struct work_struct *work)
 {
     struct chipone_ts_data *cts_data;
+    const struct cts_firmware *firmware;
+    bool need_recover;
     int ret = 0;
 
     cts_dbg("ESD protection work");
     cts_data = container_of(work, struct chipone_ts_data, esd_work.work);
-    if (!cts_is_device_enabled(&cts_data->cts_dev)) {
+    if (!cts_data->esd_enabled ||
+            !cts_is_device_enabled(&cts_data->cts_dev)) {
         cts_info("stop esd check when suspend");
         return;
     }
 
     cts_lock_device(&cts_data->cts_dev);
+    if (!cts_data->esd_enabled) {
+        cts_unlock_device(&cts_data->cts_dev);
+        return;
+    }
     if (!cts_plat_is_normal_mode(cts_data->pdata)) {
         cts_data->esd_check_fail_cnt++;
         /*reset chip next time */
@@ -2370,29 +2371,46 @@ static void cts_esd_protection_work(struct work_struct *work)
         cts_data->esd_check_fail_cnt = 0;
     }
 
-    if (cts_data->esd_check_fail_cnt >= CFG_CTS_ESD_FAILED_CONFIRM_CNT) {
-        const struct cts_firmware *firmware;
+    need_recover = cts_data->esd_check_fail_cnt >=
+            CFG_CTS_ESD_FAILED_CONFIRM_CNT;
+    cts_unlock_device(&cts_data->cts_dev);
 
-        cts_warn("ESD protection check failed, update firmware!!!");
-        cts_stop_device_esdrecover(&cts_data->cts_dev);
-        firmware = cts_request_firmware(&cts_data->cts_dev,
-            cts_data->cts_dev.hwdata->hwid, cts_data->cts_dev.hwdata->fwid, 0);
-        if (firmware) {
-            ret = cts_update_firmware(&cts_data->cts_dev, firmware, false);
-            cts_release_firmware(firmware);
-
-            if (ret)
-                cts_err("Update default firmware failed %d", ret);
-        } else
-            cts_err("Request default firmware failed %d, "
-                "please update manually!!", ret);
-
-        cts_start_device_esdrecover(&cts_data->cts_dev);
-        cts_data->esd_check_fail_cnt = 0;
+    if (!need_recover) {
+        if (cts_data->esd_enabled)
+            queue_delayed_work(cts_data->esd_workqueue,
+                &cts_data->esd_work, CFG_CTS_ESD_PROTECTION_CHECK_PERIOD);
+        return;
     }
-    queue_delayed_work(cts_data->esd_workqueue, &cts_data->esd_work,
-        CFG_CTS_ESD_PROTECTION_CHECK_PERIOD);
 
+    cts_warn("ESD protection check failed, update firmware!!!");
+    firmware = cts_request_firmware(&cts_data->cts_dev,
+        cts_data->cts_dev.hwdata->hwid, cts_data->cts_dev.hwdata->fwid, 0);
+
+    cts_lock_device(&cts_data->cts_dev);
+    if (!cts_data->esd_enabled) {
+        cts_unlock_device(&cts_data->cts_dev);
+        if (firmware)
+            cts_release_firmware(firmware);
+        return;
+    }
+
+    cts_stop_device_esdrecover(&cts_data->cts_dev);
+    if (firmware) {
+        ret = cts_update_firmware(&cts_data->cts_dev, firmware, false);
+        cts_release_firmware(firmware);
+
+        if (ret)
+            cts_err("Update default firmware failed %d", ret);
+    } else
+        cts_err("Request default firmware failed %d, "
+            "please update manually!!", ret);
+
+    cts_start_device_esdrecover(&cts_data->cts_dev);
+    cts_data->esd_check_fail_cnt = 0;
+
+    if (cts_data->esd_enabled)
+        queue_delayed_work(cts_data->esd_workqueue, &cts_data->esd_work,
+            CFG_CTS_ESD_PROTECTION_CHECK_PERIOD);
     cts_unlock_device(&cts_data->cts_dev);
 }
 
@@ -2416,7 +2434,6 @@ void cts_disable_esd_protection(struct chipone_ts_data *cts_data)
 
         cts_data->esd_enabled = false;
         cancel_delayed_work(&cts_data->esd_work);
-        flush_workqueue(cts_data->esd_workqueue);
     }
 }
 
@@ -2501,7 +2518,14 @@ void cts_heartbeat_mechanism_work(struct work_struct *work)
 
     cts_dbg("heartbeat mechanism work");
 
+    if (!cts_is_device_enabled(cts_dev))
+        return;
+
     cts_lock_device(cts_dev);
+    if (!cts_is_device_enabled(cts_dev)) {
+        cts_unlock_device(cts_dev);
+        return;
+    }
     ret = cts_tcs_get_touch_status(cts_dev);
     if (ret) {
         cts_err("get touch status failed");
@@ -2543,8 +2567,9 @@ void cts_heartbeat_mechanism_work(struct work_struct *work)
     }
 
 end:
-    queue_delayed_work(cts_data->heart_workqueue,
-            &cts_data->heart_work, msecs_to_jiffies(2000));
+    if (cts_is_device_enabled(cts_dev))
+        queue_delayed_work(cts_data->heart_workqueue,
+                &cts_data->heart_work, msecs_to_jiffies(2000));
     cts_unlock_device(cts_dev);
 }
 void cts_enable_heartbeat_mechanism(struct chipone_ts_data *cts_data)
@@ -2554,7 +2579,7 @@ void cts_enable_heartbeat_mechanism(struct chipone_ts_data *cts_data)
 }
 void cts_disable_heartbeat_mechanism(struct chipone_ts_data *cts_data)
 {
-    cancel_delayed_work_sync(&cts_data->heart_work);
+    cancel_delayed_work(&cts_data->heart_work);
 }
 #endif
 

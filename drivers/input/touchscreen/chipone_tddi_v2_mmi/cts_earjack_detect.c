@@ -100,13 +100,13 @@ static int start_earjack_detect(struct cts_earjack_detect_data *ed_data)
 
     cts_info("Start detect check file: '%s'", ed_data->earjack_state_filepath);
 
+    ed_data->running = true;
+
     if (!queue_delayed_work(ed_data->cts_data->workqueue,
         &ed_data->poll_work,
         msecs_to_jiffies(ed_data->poll_interval))) {
         cts_warn("Queue detect work while already on the queue");
     }
-
-    ed_data->running = true;
 
     return 0;
 }
@@ -120,10 +120,10 @@ static int stop_earjack_detect(struct cts_earjack_detect_data *ed_data)
 
     cts_info("Stop detect");
 
-    if (!cancel_delayed_work_sync(&ed_data->poll_work)) {
+    ed_data->running = false;
+    if (!cancel_delayed_work(&ed_data->poll_work)) {
         cts_warn("Cancel poll work while NOT pending");
     }
-    ed_data->running = false;
 
     return 0;
 }
@@ -436,9 +436,16 @@ static void poll_earjack_state_work(struct work_struct *work)
     ed_data = container_of(to_delayed_work(work),
         struct cts_earjack_detect_data, poll_work);
 
+    if (!ed_data->running)
+        return;
+
     prev_state = ed_data->state;
 
     ret = get_earjack_state(ed_data);
+    if (!ed_data->running) {
+        ed_data->state = prev_state;
+        return;
+    }
     if (ret) {
         cts_err("Get state failed %d(%s)", ret, cts_strerror(ret));
     } else {
@@ -448,6 +455,12 @@ static void poll_earjack_state_work(struct work_struct *work)
                 earjack_state_str(ed_data->state));
 
             cts_lock_device(&ed_data->cts_data->cts_dev);
+            if (!ed_data->running ||
+                    !cts_is_device_enabled(&ed_data->cts_data->cts_dev)) {
+                cts_unlock_device(&ed_data->cts_data->cts_dev);
+                ed_data->state = prev_state;
+                return;
+            }
             ret = cts_set_dev_earjack_attached(
                 &ed_data->cts_data->cts_dev, ed_data->state);
             cts_unlock_device(&ed_data->cts_data->cts_dev);
@@ -460,6 +473,9 @@ static void poll_earjack_state_work(struct work_struct *work)
             }
         }
     }
+
+    if (!ed_data->running)
+        return;
 
     if (!queue_delayed_work(ed_data->cts_data->workqueue,
         &ed_data->poll_work,
