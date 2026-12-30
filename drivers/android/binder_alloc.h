@@ -100,6 +100,11 @@ struct binder_lru_page {
  */
 struct binder_alloc {
 	struct mutex mutex;
+	/*
+	 * Serializes page population/depopulation.  When both mutexes are
+	 * needed, this one is acquired before @mutex.
+	 */
+	struct mutex page_mutex;
 	struct vm_area_struct *vma;
 	struct mm_struct *vma_vm_mm;
 	void __user *buffer;

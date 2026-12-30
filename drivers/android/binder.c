@@ -20,11 +20,17 @@
  *    used to acq/rel
  * 3) proc->inner_lock : protects the thread and node lists
  *    (proc->threads, proc->waiting_threads, proc->nodes)
- *    and all todo lists associated with the binder_proc
- *    (proc->todo, thread->todo, proc->delivered_death and
- *    node->async_todo), as well as thread->transaction_stack
+ *    and all process-wide todo lists associated with the binder_proc
+ *    (proc->todo, proc->delivered_death, proc->delivered_freeze and
+ *    node->async_todo), as well as thread lifetime state and
+ *    thread->waiting_thread_node membership.
  *    binder_inner_proc_lock() and binder_inner_proc_unlock()
  *    are used to acq/rel
+ * 4) thread->lock : protects thread-local work state
+ *    (thread->todo, thread->process_todo, thread->transaction_stack,
+ *    thread->looper, thread->looper_need_return, thread->return_error
+ *    and thread->reply_error). It may be nested under proc->inner_lock.
+ *    binder_thread_lock() and binder_thread_unlock() are used to acq/rel.
  *
  * Any lock under procA must never be nested under any lock at the same
  * level or below on procB.
@@ -43,6 +49,7 @@
 #define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
 
 #include <linux/fdtable.h>
+#include <linux/jump_label.h>
 #include <linux/file.h>
 #include <linux/freezer.h>
 #include <linux/fs.h>
@@ -63,6 +70,7 @@
 #include <linux/security.h>
 #include <linux/spinlock.h>
 #include <linux/ratelimit.h>
+#include <linux/rcupdate.h>
 #include <linux/syscalls.h>
 #include <linux/task_work.h>
 #include <linux/android_vendor.h>
@@ -176,27 +184,45 @@ static inline void binder_user_error(const char *fmt, ...)
 #define to_binder_fd_array_object(hdr) \
 	container_of(hdr, struct binder_fd_array_object, hdr)
 
-static struct binder_stats binder_stats;
+static DEFINE_PER_CPU(struct binder_stats, binder_stats_pcpu);
 
 static inline void binder_stats_deleted(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_deleted[type]);
+	atomic_inc(&this_cpu_ptr(&binder_stats_pcpu)->obj_deleted[type]);
 }
 
 static inline void binder_stats_created(enum binder_stat_types type)
 {
-	atomic_inc(&binder_stats.obj_created[type]);
+	atomic_inc(&this_cpu_ptr(&binder_stats_pcpu)->obj_created[type]);
 }
 
 struct binder_transaction_log binder_transaction_log;
 struct binder_transaction_log binder_transaction_log_failed;
 
+static DEFINE_STATIC_KEY_FALSE(binder_transaction_log_key);
+static atomic_t binder_transaction_log_users = ATOMIC_INIT(0);
+static DEFINE_PER_CPU(struct binder_transaction_log_entry,
+		      binder_transaction_log_dummy);
+
 static struct binder_transaction_log_entry *binder_transaction_log_add(
 	struct binder_transaction_log *log)
 {
 	struct binder_transaction_log_entry *e;
-	unsigned int cur = atomic_inc_return(&log->cur);
+	unsigned int cur;
 
+	/*
+	 * Transaction logging is only useful while someone is reading the
+	 * debugfs file.  Avoid the global ring and its atomic on the common
+	 * path; fall back to a per-CPU scratch entry so callers stay branch
+	 * free while recording is disabled.
+	 */
+	if (!static_branch_unlikely(&binder_transaction_log_key)) {
+		e = this_cpu_ptr(&binder_transaction_log_dummy);
+		WRITE_ONCE(e->debug_id_done, 0);
+		return e;
+	}
+
+	cur = atomic_inc_return(&log->cur);
 	if (cur >= ARRAY_SIZE(log->entry))
 		log->full = true;
 	e = &log->entry[cur % ARRAY_SIZE(log->entry)];
@@ -239,14 +265,14 @@ _binder_proc_lock(struct binder_proc *proc, int line)
 {
 	binder_debug(BINDER_DEBUG_SPINLOCKS,
 		     "%s: line=%d\n", __func__, line);
-	spin_lock(&proc->outer_lock);
+	write_lock(&proc->outer_lock);
 }
 
 /**
- * binder_proc_unlock() - Release spinlock for given binder_proc
- * @proc:         struct binder_proc to acquire
+ * binder_proc_unlock() - Release outer lock for given binder_proc
+ * @proc:         struct binder_proc to unlock
  *
- * Release lock acquired via binder_proc_lock()
+ * Release write lock acquired via binder_proc_lock()
  */
 #define binder_proc_unlock(_proc) _binder_proc_unlock(_proc, __LINE__)
 static void
@@ -255,7 +281,32 @@ _binder_proc_unlock(struct binder_proc *proc, int line)
 {
 	binder_debug(BINDER_DEBUG_SPINLOCKS,
 		     "%s: line=%d\n", __func__, line);
-	spin_unlock(&proc->outer_lock);
+	write_unlock(&proc->outer_lock);
+}
+
+/*
+ * Read-side lock for hot transaction lookups. Multiple threads in the same
+ * process can resolve handles concurrently; only ref mutations need the
+ * exclusive outer_lock.
+ */
+#define binder_proc_read_lock(proc) _binder_proc_read_lock(proc, __LINE__)
+static void
+_binder_proc_read_lock(struct binder_proc *proc, int line)
+	__acquires(&proc->outer_lock)
+{
+	binder_debug(BINDER_DEBUG_SPINLOCKS,
+		     "%s: line=%d\n", __func__, line);
+	read_lock(&proc->outer_lock);
+}
+
+#define binder_proc_read_unlock(_proc) _binder_proc_read_unlock(_proc, __LINE__)
+static void
+_binder_proc_read_unlock(struct binder_proc *proc, int line)
+	__releases(&proc->outer_lock)
+{
+	binder_debug(BINDER_DEBUG_SPINLOCKS,
+		     "%s: line=%d\n", __func__, line);
+	read_unlock(&proc->outer_lock);
 }
 
 /**
@@ -288,6 +339,30 @@ _binder_inner_proc_unlock(struct binder_proc *proc, int line)
 	binder_debug(BINDER_DEBUG_SPINLOCKS,
 		     "%s: line=%d\n", __func__, line);
 	spin_unlock(&proc->inner_lock);
+}
+
+/*
+ * Per-thread inner lock.  May be taken while proc->inner_lock is held, but
+ * proc->inner_lock must never be acquired while thread->lock is held.
+ */
+#define binder_thread_lock(thread) _binder_thread_lock(thread, __LINE__)
+static void
+_binder_thread_lock(struct binder_thread *thread, int line)
+	__acquires(&thread->lock)
+{
+	binder_debug(BINDER_DEBUG_SPINLOCKS,
+		     "%s: line=%d\n", __func__, line);
+	spin_lock(&thread->lock);
+}
+
+#define binder_thread_unlock(thread) _binder_thread_unlock(thread, __LINE__)
+static void
+_binder_thread_unlock(struct binder_thread *thread, int line)
+	__releases(&thread->lock)
+{
+	binder_debug(BINDER_DEBUG_SPINLOCKS,
+		     "%s: line=%d\n", __func__, line);
+	spin_unlock(&thread->lock);
 }
 
 /**
@@ -409,6 +484,14 @@ binder_enqueue_work_ilocked(struct binder_work *work,
 	list_add_tail(&work->entry, target_list);
 }
 
+static void
+__binder_enqueue_deferred_thread_work_locked(struct binder_thread *thread,
+					     struct binder_work *work)
+{
+	assert_spin_locked(&thread->lock);
+	binder_enqueue_work_ilocked(work, &thread->todo);
+}
+
 /**
  * binder_enqueue_deferred_thread_work_ilocked() - Add deferred thread work
  * @thread:       thread to queue work to
@@ -425,7 +508,29 @@ binder_enqueue_deferred_thread_work_ilocked(struct binder_thread *thread,
 					    struct binder_work *work)
 {
 	WARN_ON(!list_empty(&thread->waiting_thread_node));
-	binder_enqueue_work_ilocked(work, &thread->todo);
+	binder_thread_lock(thread);
+	__binder_enqueue_deferred_thread_work_locked(thread, work);
+	binder_thread_unlock(thread);
+}
+
+static bool
+__binder_enqueue_thread_work_locked(struct binder_thread *thread,
+				    struct binder_work *work)
+{
+	bool wake_poll;
+
+	__binder_enqueue_deferred_thread_work_locked(thread, work);
+	/*
+	 * (e)poll-based threads require an explicit wakeup signal when queuing
+	 * their own work; they rely on these events to consume messages without
+	 * I/O block.  Record the !process_todo transition here and perform the
+	 * actual wakeup after proc->inner_lock has been dropped.
+	 */
+	wake_poll = (thread->looper & BINDER_LOOPER_STATE_POLL) &&
+		    thread->pid == current->pid &&
+		    !thread->process_todo;
+	thread->process_todo = true;
+	return wake_poll;
 }
 
 /**
@@ -438,23 +543,29 @@ binder_enqueue_deferred_thread_work_ilocked(struct binder_thread *thread,
  *
  * Requires the proc->inner_lock to be held.
  */
-static void
+static bool
 binder_enqueue_thread_work_ilocked(struct binder_thread *thread,
 				   struct binder_work *work)
 {
+	bool wake_poll;
+
 	WARN_ON(!list_empty(&thread->waiting_thread_node));
-	binder_enqueue_work_ilocked(work, &thread->todo);
+	binder_thread_lock(thread);
+	wake_poll = __binder_enqueue_thread_work_locked(thread, work);
+	binder_thread_unlock(thread);
+	return wake_poll;
+}
 
-	/* (e)poll-based threads require an explicit wakeup signal when
-	 * queuing their own work; they rely on these events to consume
-	 * messages without I/O block. Without it, threads risk waiting
-	 * indefinitely without handling the work.
-	 */
-	if (thread->looper & BINDER_LOOPER_STATE_POLL &&
-	    thread->pid == current->pid && !thread->process_todo)
+static void binder_wakeup_self_if_poll(struct binder_thread *thread)
+{
+	bool wake_poll;
+
+	binder_thread_lock(thread);
+	wake_poll = (thread->looper & BINDER_LOOPER_STATE_POLL) &&
+		    thread->pid == current->pid;
+	binder_thread_unlock(thread);
+	if (wake_poll)
 		wake_up_interruptible_sync(&thread->wait);
-
-	thread->process_todo = true;
 }
 
 /**
@@ -469,9 +580,13 @@ static void
 binder_enqueue_thread_work(struct binder_thread *thread,
 			   struct binder_work *work)
 {
+	bool wake_poll;
+
 	binder_inner_proc_lock(thread->proc);
-	binder_enqueue_thread_work_ilocked(thread, work);
+	wake_poll = binder_enqueue_thread_work_ilocked(thread, work);
 	binder_inner_proc_unlock(thread->proc);
+	if (wake_poll)
+		binder_wakeup_self_if_poll(thread);
 }
 
 static void
@@ -512,12 +627,49 @@ binder_defer_work(struct binder_proc *proc, enum binder_deferred_state defer);
 static void binder_free_thread(struct binder_thread *thread);
 static void binder_free_proc(struct binder_proc *proc);
 static void binder_inc_node_tmpref_ilocked(struct binder_node *node);
+static void binder_thread_dec_tmpref(struct binder_thread *thread);
+static void binder_proc_dec_tmpref(struct binder_proc *proc);
+static void binder_walt_mark_low_latency(struct binder_thread *thread);
+
+/*
+ * Wakeup targets selected while proc->inner_lock is held.  Both each proc and
+ * each selected thread (if any) are kept alive with a temporary reference so
+ * the actual wake_up() can be performed after all binder spinlocks have been
+ * dropped.  A small batch lets rare multi-target paths (freeze/death work)
+ * release node->lock before waking.
+ */
+#define BINDER_WAKEUP_MAX 8
+struct binder_wakeup_target {
+	struct binder_proc *proc;
+	struct binder_thread *thread;
+	bool sync;
+};
+
+struct binder_wakeup {
+	unsigned int nr;
+	struct binder_wakeup_target target[BINDER_WAKEUP_MAX];
+};
+
+static inline void binder_wakeup_init(struct binder_wakeup *wake)
+{
+	wake->nr = 0;
+}
+
+static inline bool binder_wakeup_has_room(struct binder_wakeup *wake)
+{
+	return wake->nr < BINDER_WAKEUP_MAX;
+}
 
 static bool binder_has_work_ilocked(struct binder_thread *thread,
 				    bool do_proc_work)
 {
-	return thread->process_todo ||
-		thread->looper_need_return ||
+	bool has_work;
+
+	binder_thread_lock(thread);
+	has_work = thread->process_todo || thread->looper_need_return;
+	binder_thread_unlock(thread);
+
+	return has_work ||
 		(do_proc_work &&
 		 !binder_worklist_empty_ilocked(&thread->proc->todo));
 }
@@ -535,34 +687,13 @@ static bool binder_has_work(struct binder_thread *thread, bool do_proc_work)
 
 static bool binder_available_for_proc_work_ilocked(struct binder_thread *thread)
 {
-	return !thread->transaction_stack &&
-		binder_worklist_empty_ilocked(&thread->todo);
-}
+	bool available;
 
-static void binder_wakeup_poll_threads_ilocked(struct binder_proc *proc,
-					       bool sync)
-{
-	struct rb_node *n;
-	struct binder_thread *thread;
-
-	for (n = rb_first(&proc->threads); n != NULL; n = rb_next(n)) {
-		thread = rb_entry(n, struct binder_thread, rb_node);
-		if (thread->looper & BINDER_LOOPER_STATE_POLL &&
-		    binder_available_for_proc_work_ilocked(thread)) {
-#ifdef CONFIG_SCHED_WALT
-			if (thread->task && current->signal &&
-				(current->signal->oom_score_adj == 0) &&
-				((current->prio < DEFAULT_PRIO) ||
-					(thread->task->group_leader->prio < MAX_RT_PRIO)))
-				thread->task->wts.low_latency |=
-						WALT_LOW_LATENCY_BINDER;
-#endif
-			if (sync)
-				wake_up_interruptible_sync(&thread->wait);
-			else
-				wake_up_interruptible(&thread->wait);
-		}
-	}
+	binder_thread_lock(thread);
+	available = !thread->transaction_stack &&
+		    binder_worklist_empty_ilocked(&thread->todo);
+	binder_thread_unlock(thread);
+	return available;
 }
 
 /**
@@ -609,49 +740,61 @@ binder_select_thread_ilocked(struct binder_proc *proc)
  * to handle the work (if they don't have a thread already),
  * and pass the result into the @thread parameter.
  */
-static void binder_wakeup_thread_ilocked(struct binder_proc *proc,
-					 struct binder_thread *thread,
-					 bool sync)
+/*
+ * Select a thread that should be woken after the spinlocks are dropped and
+ * pin both the proc and (if present) the thread until binder_wakeup_finish().
+ * If no waiting thread exists, binder_wakeup_finish() wakes pollers through
+ * proc->poll_wait.  Callers must invoke binder_wakeup_finish() with no binder
+ * spinlocks held.
+ */
+static bool binder_wakeup_arm_ilocked(struct binder_wakeup *wake,
+				      struct binder_proc *proc, bool sync)
 {
+	struct binder_wakeup_target *target;
+
 	assert_spin_locked(&proc->inner_lock);
-
-	if (thread) {
-#ifdef CONFIG_SCHED_WALT
-		if (thread->task && current->signal &&
-			(current->signal->oom_score_adj == 0) &&
-			((current->prio < DEFAULT_PRIO) ||
-				(thread->task->group_leader->prio < MAX_RT_PRIO)))
-			thread->task->wts.low_latency |=
-					WALT_LOW_LATENCY_BINDER;
-#endif
-		if (sync)
-			wake_up_interruptible_sync(&thread->wait);
-		else
-			wake_up_interruptible(&thread->wait);
-		return;
-	}
-
-	/* Didn't find a thread waiting for proc work; this can happen
-	 * in two scenarios:
-	 * 1. All threads are busy handling transactions
-	 *    In that case, one of those threads should call back into
-	 *    the kernel driver soon and pick up this work.
-	 * 2. Threads are using the (e)poll interface, in which case
-	 *    they may be blocked on the waitqueue without having been
-	 *    added to waiting_threads. For this case, we just iterate
-	 *    over all threads not handling transaction work, and
-	 *    wake them all up. We wake all because we don't know whether
-	 *    a thread that called into (e)poll is handling non-binder
-	 *    work currently.
-	 */
-	binder_wakeup_poll_threads_ilocked(proc, sync);
+	if (!binder_wakeup_has_room(wake))
+		return false;
+	target = &wake->target[wake->nr++];
+	target->proc = proc;
+	target->sync = sync;
+	proc->tmp_ref++;
+	target->thread = binder_select_thread_ilocked(proc);
+	if (target->thread)
+		atomic_inc(&target->thread->tmp_ref);
+	return true;
 }
 
-static void binder_wakeup_proc_ilocked(struct binder_proc *proc)
+static void binder_wakeup_finish(struct binder_wakeup *wake)
 {
-	struct binder_thread *thread = binder_select_thread_ilocked(proc);
+	unsigned int i;
 
-	binder_wakeup_thread_ilocked(proc, thread, /* sync = */false);
+	for (i = 0; i < wake->nr; i++) {
+		struct binder_wakeup_target *target = &wake->target[i];
+		struct binder_proc *proc = target->proc;
+		struct binder_thread *thread = target->thread;
+
+		if (thread) {
+			binder_walt_mark_low_latency(thread);
+			if (target->sync)
+				wake_up_interruptible_sync(&thread->wait);
+			else
+				wake_up_interruptible(&thread->wait);
+			binder_thread_dec_tmpref(thread);
+		} else {
+			/*
+			 * Polling threads register on proc->poll_wait, so this
+			 * is O(1) instead of walking every binder thread in the
+			 * process.
+			 */
+			if (target->sync)
+				wake_up_interruptible_sync(&proc->poll_wait);
+			else
+				wake_up_interruptible(&proc->poll_wait);
+		}
+		binder_proc_dec_tmpref(proc);
+	}
+	wake->nr = 0;
 }
 
 static bool is_rt_policy(int policy)
@@ -840,6 +983,24 @@ static void binder_transaction_priority(struct binder_thread *thread,
 	trace_android_vh_binder_set_priority(t, task);
 }
 
+/*
+ * WALT low-latency hint.  Keep this out of the binder spinlocks: the
+ * original code updated the target task's wts state while holding
+ * proc->inner_lock.
+ */
+static void binder_walt_mark_low_latency(struct binder_thread *thread)
+{
+#ifdef CONFIG_SCHED_WALT
+	if (thread->task && current->signal &&
+	    (current->signal->oom_score_adj == 0) &&
+	    ((current->prio < DEFAULT_PRIO) ||
+	     (thread->task->group_leader->prio < MAX_RT_PRIO)))
+		thread->task->wts.low_latency |= WALT_LOW_LATENCY_BINDER;
+#else
+	(void)thread;
+#endif
+}
+
 static struct binder_node *binder_get_node_ilocked(struct binder_proc *proc,
 						   binder_uintptr_t ptr)
 {
@@ -967,6 +1128,108 @@ static void binder_free_node(struct binder_node *node)
 	binder_stats_deleted(BINDER_STAT_NODE);
 }
 
+static bool binder_work_queued_ilocked(struct list_head *list,
+				       struct binder_work *work)
+{
+	struct binder_work *w;
+
+	list_for_each_entry(w, list, entry) {
+		if (w == work)
+			return true;
+	}
+	return false;
+}
+
+static bool binder_work_queued_on_thread_ilocked(struct binder_thread *thread,
+						 struct binder_work *work)
+{
+	bool queued;
+
+	binder_thread_lock(thread);
+	queued = binder_work_queued_ilocked(&thread->todo, work);
+	binder_thread_unlock(thread);
+	return queued;
+}
+
+/*
+ * Check whether node->work is currently queued.  node->work may be on
+ * proc->todo (protected by proc->inner_lock) or on any thread's todo list
+ * (protected by that thread's lock).  Threads removed from proc->threads
+ * stay on proc->releasing_threads until their todo list has been drained,
+ * so they must be scanned as well.  The caller holds node->lock and, if
+ * node->proc is non-NULL, proc->inner_lock.
+ */
+static bool binder_node_work_queued_nilocked(struct binder_node *node)
+{
+	struct binder_proc *proc = node->proc;
+	struct rb_node *n;
+	struct binder_thread *thread;
+
+	if (!proc)
+		return !list_empty(&node->work.entry);
+
+	if (binder_work_queued_ilocked(&proc->todo, &node->work))
+		return true;
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		if (binder_work_queued_on_thread_ilocked(thread,
+							 &node->work))
+			return true;
+	}
+	list_for_each_entry(thread, &proc->releasing_threads,
+			    releasing_node) {
+		if (binder_work_queued_on_thread_ilocked(thread,
+							 &node->work))
+			return true;
+	}
+	return false;
+}
+
+static void binder_dequeue_node_work_ilocked(struct binder_node *node)
+{
+	struct binder_proc *proc = node->proc;
+	struct rb_node *n;
+	struct binder_thread *thread;
+
+	if (!proc) {
+		binder_dequeue_work_ilocked(&node->work);
+		return;
+	}
+
+	if (binder_work_queued_ilocked(&proc->todo, &node->work)) {
+		binder_dequeue_work_ilocked(&node->work);
+		return;
+	}
+
+	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		bool queued;
+
+		thread = rb_entry(n, struct binder_thread, rb_node);
+		binder_thread_lock(thread);
+		queued = binder_work_queued_ilocked(&thread->todo,
+						    &node->work);
+		if (queued)
+			binder_dequeue_work_ilocked(&node->work);
+		binder_thread_unlock(thread);
+		if (queued)
+			return;
+	}
+	list_for_each_entry(thread, &proc->releasing_threads,
+			    releasing_node) {
+		bool queued;
+
+		binder_thread_lock(thread);
+		queued = binder_work_queued_ilocked(&thread->todo,
+						    &node->work);
+		if (queued)
+			binder_dequeue_work_ilocked(&node->work);
+		binder_thread_unlock(thread);
+		if (queued)
+			return;
+	}
+}
+
 static int binder_inc_node_nilocked(struct binder_node *node, int strong,
 				    int internal,
 				    struct list_head *target_list)
@@ -981,7 +1244,8 @@ static int binder_inc_node_nilocked(struct binder_node *node, int strong,
 			if (target_list == NULL &&
 			    node->internal_strong_refs == 0 &&
 			    !(node->proc &&
-			      node == node->proc->context->binder_context_mgr_node &&
+			      node == READ_ONCE(node->proc->context->
+						 binder_context_mgr_node) &&
 			      node->has_strong_ref)) {
 				pr_err("invalid inc strong node for %d\n",
 					node->debug_id);
@@ -993,15 +1257,19 @@ static int binder_inc_node_nilocked(struct binder_node *node, int strong,
 		if (!node->has_strong_ref && target_list) {
 			struct binder_thread *thread = container_of(target_list,
 						    struct binder_thread, todo);
-			binder_dequeue_work_ilocked(&node->work);
+
 			BUG_ON(&thread->todo != target_list);
+			binder_dequeue_node_work_ilocked(node);
 			binder_enqueue_deferred_thread_work_ilocked(thread,
 								   &node->work);
 		}
 	} else {
 		if (!internal)
 			node->local_weak_refs++;
-		if (!node->has_weak_ref && list_empty(&node->work.entry)) {
+		if (!node->has_weak_ref &&
+		    !binder_node_work_queued_nilocked(node)) {
+			struct binder_thread *thread;
+
 			if (target_list == NULL) {
 				pr_err("invalid inc weak node for %d\n",
 					node->debug_id);
@@ -1010,7 +1278,11 @@ static int binder_inc_node_nilocked(struct binder_node *node, int strong,
 			/*
 			 * See comment above
 			 */
-			binder_enqueue_work_ilocked(&node->work, target_list);
+			thread = container_of(target_list,
+					      struct binder_thread, todo);
+			BUG_ON(&thread->todo != target_list);
+			binder_enqueue_deferred_thread_work_ilocked(thread,
+								   &node->work);
 		}
 	}
 	return 0;
@@ -1029,7 +1301,8 @@ static int binder_inc_node(struct binder_node *node, int strong, int internal,
 }
 
 static bool binder_dec_node_nilocked(struct binder_node *node,
-				     int strong, int internal)
+				     int strong, int internal,
+				     struct binder_wakeup *wake)
 {
 	struct binder_proc *proc = node->proc;
 
@@ -1054,7 +1327,7 @@ static bool binder_dec_node_nilocked(struct binder_node *node,
 	if (proc && (node->has_strong_ref || node->has_weak_ref)) {
 		if (list_empty(&node->work.entry)) {
 			binder_enqueue_work_ilocked(&node->work, &proc->todo);
-			binder_wakeup_proc_ilocked(proc);
+			binder_wakeup_arm_ilocked(wake, proc, false);
 		}
 	} else {
 		if (hlist_empty(&node->refs) && !node->local_strong_refs &&
@@ -1091,10 +1364,13 @@ static bool binder_dec_node_nilocked(struct binder_node *node,
 static void binder_dec_node(struct binder_node *node, int strong, int internal)
 {
 	bool free_node;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_node_inner_lock(node);
-	free_node = binder_dec_node_nilocked(node, strong, internal);
+	free_node = binder_dec_node_nilocked(node, strong, internal, &wake);
 	binder_node_inner_unlock(node);
+	binder_wakeup_finish(&wake);
 	if (free_node)
 		binder_free_node(node);
 }
@@ -1146,7 +1422,9 @@ static void binder_inc_node_tmpref(struct binder_node *node)
 static void binder_dec_node_tmpref(struct binder_node *node)
 {
 	bool free_node;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_node_inner_lock(node);
 	if (!node->proc)
 		spin_lock(&binder_dead_nodes_lock);
@@ -1164,8 +1442,9 @@ static void binder_dec_node_tmpref(struct binder_node *node)
 	 * causes no actual reference to be released in binder_dec_node().
 	 * If that changes, a change is needed here too.
 	 */
-	free_node = binder_dec_node_nilocked(node, 0, 1);
+	free_node = binder_dec_node_nilocked(node, 0, 1, &wake);
 	binder_node_inner_unlock(node);
+	binder_wakeup_finish(&wake);
 	if (free_node)
 		binder_free_node(node);
 }
@@ -1248,7 +1527,8 @@ static struct binder_ref *binder_get_ref_for_node_olocked(
 	rb_link_node(&new_ref->rb_node_node, parent, p);
 	rb_insert_color(&new_ref->rb_node_node, &proc->refs_by_node);
 
-	new_ref->data.desc = (node == context->binder_context_mgr_node) ? 0 : 1;
+	new_ref->data.desc =
+		(node == READ_ONCE(context->binder_context_mgr_node)) ? 0 : 1;
 	for (n = rb_first(&proc->refs_by_desc); n != NULL; n = rb_next(n)) {
 		ref = rb_entry(n, struct binder_ref, rb_node_desc);
 		if (ref->data.desc > new_ref->data.desc)
@@ -1282,7 +1562,8 @@ static struct binder_ref *binder_get_ref_for_node_olocked(
 	return new_ref;
 }
 
-static void binder_cleanup_ref_olocked(struct binder_ref *ref)
+static void binder_cleanup_ref_olocked(struct binder_ref *ref,
+				       struct binder_wakeup *wake)
 {
 	bool delete_node = false;
 
@@ -1296,10 +1577,10 @@ static void binder_cleanup_ref_olocked(struct binder_ref *ref)
 
 	binder_node_inner_lock(ref->node);
 	if (ref->data.strong)
-		binder_dec_node_nilocked(ref->node, 1, 1);
+		binder_dec_node_nilocked(ref->node, 1, 1, wake);
 
 	hlist_del(&ref->node_entry);
-	delete_node = binder_dec_node_nilocked(ref->node, 0, 1);
+	delete_node = binder_dec_node_nilocked(ref->node, 0, 1, wake);
 	binder_node_inner_unlock(ref->node);
 	/*
 	 * Clear ref->node unless we want the caller to free the node
@@ -1370,7 +1651,8 @@ static int binder_inc_ref_olocked(struct binder_ref *ref, int strong,
  *
  * Return: true if ref is cleaned up and ready to be freed
  */
-static bool binder_dec_ref_olocked(struct binder_ref *ref, int strong)
+static bool binder_dec_ref_olocked(struct binder_ref *ref, int strong,
+				   struct binder_wakeup *wake)
 {
 	if (strong) {
 		if (ref->data.strong == 0) {
@@ -1381,8 +1663,11 @@ static bool binder_dec_ref_olocked(struct binder_ref *ref, int strong)
 			return false;
 		}
 		ref->data.strong--;
-		if (ref->data.strong == 0)
-			binder_dec_node(ref->node, strong, 1);
+		if (ref->data.strong == 0) {
+			binder_node_inner_lock(ref->node);
+			binder_dec_node_nilocked(ref->node, strong, 1, wake);
+			binder_node_inner_unlock(ref->node);
+		}
 	} else {
 		if (ref->data.weak == 0) {
 			binder_user_error("%d invalid dec weak, ref %d desc %d s %d w %d\n",
@@ -1394,7 +1679,7 @@ static bool binder_dec_ref_olocked(struct binder_ref *ref, int strong)
 		ref->data.weak--;
 	}
 	if (ref->data.strong == 0 && ref->data.weak == 0) {
-		binder_cleanup_ref_olocked(ref);
+		binder_cleanup_ref_olocked(ref, wake);
 		return true;
 	}
 	return false;
@@ -1419,7 +1704,7 @@ static struct binder_node *binder_get_node_from_ref(
 	struct binder_node *node;
 	struct binder_ref *ref;
 
-	binder_proc_lock(proc);
+	binder_proc_read_lock(proc);
 	ref = binder_get_ref_olocked(proc, desc, need_strong_ref);
 	if (!ref)
 		goto err_no_ref;
@@ -1431,12 +1716,12 @@ static struct binder_node *binder_get_node_from_ref(
 	binder_inc_node_tmpref(node);
 	if (rdata)
 		*rdata = ref->data;
-	binder_proc_unlock(proc);
+	binder_proc_read_unlock(proc);
 
 	return node;
 
 err_no_ref:
-	binder_proc_unlock(proc);
+	binder_proc_read_unlock(proc);
 	return NULL;
 }
 
@@ -1476,7 +1761,9 @@ static int binder_update_ref_for_handle(struct binder_proc *proc,
 	int ret = 0;
 	struct binder_ref *ref;
 	bool delete_ref = false;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_proc_lock(proc);
 	ref = binder_get_ref_olocked(proc, desc, strong);
 	if (!ref) {
@@ -1486,11 +1773,12 @@ static int binder_update_ref_for_handle(struct binder_proc *proc,
 	if (increment)
 		ret = binder_inc_ref_olocked(ref, strong, NULL);
 	else
-		delete_ref = binder_dec_ref_olocked(ref, strong);
+		delete_ref = binder_dec_ref_olocked(ref, strong, &wake);
 
 	if (rdata)
 		*rdata = ref->data;
 	binder_proc_unlock(proc);
+	binder_wakeup_finish(&wake);
 
 	if (delete_ref)
 		binder_free_ref(ref);
@@ -1541,7 +1829,9 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 	struct binder_ref *ref;
 	struct binder_ref *new_ref = NULL;
 	int ret = 0;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_proc_lock(proc);
 	ref = binder_get_ref_for_node_olocked(proc, node, NULL);
 	if (!ref) {
@@ -1562,11 +1852,12 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 		 * with strong=0 and a tmp_refs will not decrement
 		 * the node. The new_ref gets kfree'd below.
 		 */
-		binder_cleanup_ref_olocked(new_ref);
+		binder_cleanup_ref_olocked(new_ref, &wake);
 		ref = NULL;
 	}
 
 	binder_proc_unlock(proc);
+	binder_wakeup_finish(&wake);
 	if (new_ref && ref != new_ref)
 		/*
 		 * Another thread created the ref first so
@@ -1576,11 +1867,15 @@ static int binder_inc_ref_for_node(struct binder_proc *proc,
 	return ret;
 }
 
+/*
+ * Requires proc->inner_lock and @target_thread->lock to be held.
+ */
 static void binder_pop_transaction_ilocked(struct binder_thread *target_thread,
 					   struct binder_transaction *t)
 {
 	BUG_ON(!target_thread);
 	assert_spin_locked(&target_thread->proc->inner_lock);
+	assert_spin_locked(&target_thread->lock);
 	BUG_ON(target_thread->transaction_stack != t);
 	BUG_ON(target_thread->transaction_stack->from != target_thread);
 	target_thread->transaction_stack =
@@ -1723,16 +2018,24 @@ static void binder_free_transaction(struct binder_transaction *t)
 	struct binder_proc *target_proc = t->to_proc;
 
 	if (target_proc) {
+		bool wake_freeze = false;
+
 		binder_inner_proc_lock(target_proc);
 		target_proc->outstanding_txns--;
 		if (target_proc->outstanding_txns < 0)
 			pr_warn("%s: Unexpected outstanding_txns %d\n",
 				__func__, target_proc->outstanding_txns);
-		if (!target_proc->outstanding_txns && target_proc->is_frozen)
-			wake_up_interruptible_all(&target_proc->freeze_wait);
+		if (!target_proc->outstanding_txns && target_proc->is_frozen) {
+			wake_freeze = true;
+			target_proc->tmp_ref++;
+		}
 		if (t->buffer)
 			t->buffer->transaction = NULL;
 		binder_inner_proc_unlock(target_proc);
+		if (wake_freeze) {
+			wake_up_interruptible_all(&target_proc->freeze_wait);
+			binder_proc_dec_tmpref(target_proc);
+		}
 	}
 	/*
 	 * If the transaction has no target_proc, then
@@ -1753,19 +2056,22 @@ static void binder_send_failed_reply(struct binder_transaction *t,
 	while (1) {
 		target_thread = binder_get_txn_from_and_acq_inner(t);
 		if (target_thread) {
+			bool wake = false;
+
 			binder_debug(BINDER_DEBUG_FAILED_TRANSACTION,
 				     "send failed reply for transaction %d to %d:%d\n",
 				      t->debug_id,
 				      target_thread->proc->pid,
 				      target_thread->pid);
 
+			binder_thread_lock(target_thread);
 			binder_pop_transaction_ilocked(target_thread, t);
 			if (target_thread->reply_error.cmd == BR_OK) {
 				target_thread->reply_error.cmd = error_code;
-				binder_enqueue_thread_work_ilocked(
+				__binder_enqueue_thread_work_locked(
 					target_thread,
 					&target_thread->reply_error.work);
-				wake_up_interruptible(&target_thread->wait);
+				wake = true;
 			} else {
 				/*
 				 * Cannot get here for normal operation, but
@@ -1776,7 +2082,12 @@ static void binder_send_failed_reply(struct binder_transaction *t,
 				pr_warn("Unexpected reply error: %u\n",
 					target_thread->reply_error.cmd);
 			}
+			binder_thread_unlock(target_thread);
 			binder_inner_proc_unlock(target_thread->proc);
+			if (wake) {
+				binder_walt_mark_low_latency(target_thread);
+				wake_up_interruptible(&target_thread->wait);
+			}
 			binder_thread_dec_tmpref(target_thread);
 			binder_free_transaction(t);
 			return;
@@ -2247,8 +2558,11 @@ static void binder_transaction_buffer_release(struct binder_proc *proc,
 					 * back to userspace to complete the
 					 * deferred close
 					 */
-					if (thread)
+					if (thread) {
+						binder_thread_lock(thread);
 						thread->looper_need_return = true;
+						binder_thread_unlock(thread);
+					}
 				}
 			}
 		} break;
@@ -2903,18 +3217,78 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	struct binder_node *node = t->buffer->target_node;
 	bool oneway = !!(t->flags & TF_ONE_WAY);
 	bool pending_async = false;
+	bool selected = false;
 	struct binder_transaction *t_outdated = NULL;
+	int ret = 0;
 
 	BUG_ON(!node);
-	binder_node_lock(node);
+	BUG_ON(oneway && thread);
 
+	/*
+	 * Only oneway transactions need node->lock.  The node's scheduling
+	 * fields are immutable after binder_init_node(), and synchronous
+	 * transactions already hold a tmpref on the node.
+	 *
+	 * If this is the first async transaction for the node, set the flag
+	 * and drop node->lock immediately; nothing below needs it.  If an
+	 * async transaction is already active, keep node->lock so we can
+	 * append to node->async_todo under the normal node->inner ordering.
+	 */
 	if (oneway) {
-		BUG_ON(thread);
-		if (node->has_async_transaction) {
+		binder_node_lock(node);
+		if (node->has_async_transaction)
 			pending_async = true;
-		} else {
+		else
 			node->has_async_transaction = true;
+		if (!pending_async)
+			binder_node_unlock(node);
+	}
+
+	/*
+	 * The supplied target thread is already protected by the caller's
+	 * tmpref.  Validate it under inner_lock, then drop the lock before
+	 * priority inheritance, which may take scheduler locks.
+	 */
+	if (thread) {
+		binder_inner_proc_lock(proc);
+		if (proc->is_frozen) {
+			proc->sync_recv |= !oneway;
+			proc->async_recv |= oneway;
 		}
+		if ((proc->is_frozen && !oneway) || proc->is_dead ||
+		    thread->is_dead) {
+			ret = proc->is_frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
+			binder_inner_proc_unlock(proc);
+			return ret;
+		}
+		atomic_inc(&thread->tmp_ref);
+		binder_inner_proc_unlock(proc);
+
+		binder_transaction_priority(thread, t, node);
+
+		binder_inner_proc_lock(proc);
+		if (proc->is_frozen) {
+			proc->sync_recv |= !oneway;
+			proc->async_recv |= oneway;
+		}
+		if ((proc->is_frozen && !oneway) || proc->is_dead ||
+		    thread->is_dead) {
+			ret = proc->is_frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
+			binder_inner_proc_unlock(proc);
+			binder_thread_dec_tmpref(thread);
+			return ret;
+		}
+		binder_enqueue_thread_work_ilocked(thread, &t->work);
+		proc->outstanding_txns++;
+		binder_inner_proc_unlock(proc);
+
+		binder_walt_mark_low_latency(thread);
+		if (!oneway)
+			wake_up_interruptible_sync(&thread->wait);
+		else
+			wake_up_interruptible(&thread->wait);
+		binder_thread_dec_tmpref(thread);
+		return 0;
 	}
 
 	binder_inner_proc_lock(proc);
@@ -2923,25 +3297,54 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		proc->async_recv |= oneway;
 	}
 
-	if ((proc->is_frozen && !oneway) || proc->is_dead ||
-			(thread && thread->is_dead)) {
-		binder_inner_proc_unlock(proc);
-		binder_node_unlock(node);
-		return proc->is_frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
+	if ((proc->is_frozen && !oneway) || proc->is_dead) {
+		ret = proc->is_frozen ? BR_FROZEN_REPLY : BR_DEAD_REPLY;
+		goto err_unlock;
 	}
 
-	if (!thread && !pending_async)
+	if (!pending_async) {
 		thread = binder_select_thread_ilocked(proc);
+		if (thread) {
+			atomic_inc(&thread->tmp_ref);
+			selected = true;
+			binder_inner_proc_unlock(proc);
+
+			binder_transaction_priority(thread, t, node);
+
+			binder_inner_proc_lock(proc);
+			if (proc->is_frozen) {
+				proc->sync_recv |= !oneway;
+				proc->async_recv |= oneway;
+			}
+			if (proc->is_dead || thread->is_dead) {
+				ret = BR_DEAD_REPLY;
+				goto err_selected;
+			}
+			if (proc->is_frozen && !oneway) {
+				ret = BR_FROZEN_REPLY;
+				goto err_selected;
+			}
+			/*
+			 * While inner_lock was dropped, the selected thread can
+			 * wake from a signal and re-add itself to
+			 * waiting_threads.  We are selecting it again, so make
+			 * sure it is not left on the waiting list before
+			 * enqueueing work (binder_enqueue_thread_work_ilocked()
+			 * requires this).
+			 */
+			if (!list_empty(&thread->waiting_thread_node))
+				list_del_init(&thread->waiting_thread_node);
+		}
+	}
 
 	if (thread) {
-		binder_transaction_priority(thread, t, node);
 		binder_enqueue_thread_work_ilocked(thread, &t->work);
 	} else if (!pending_async) {
 		binder_enqueue_work_ilocked(&t->work, &proc->todo);
 	} else {
 		if ((t->flags & TF_UPDATE_TXN) && proc->is_frozen) {
 			t_outdated = binder_find_outdated_transaction_ilocked(t,
-									      &node->async_todo);
+								      &node->async_todo);
 			if (t_outdated) {
 				binder_debug(BINDER_DEBUG_TRANSACTION,
 					     "txn %d supersedes %d\n",
@@ -2953,12 +3356,33 @@ static int binder_proc_transaction(struct binder_transaction *t,
 		binder_enqueue_work_ilocked(&t->work, &node->async_todo);
 	}
 
-	if (!pending_async)
-		binder_wakeup_thread_ilocked(proc, thread, !oneway /* sync */);
-
 	proc->outstanding_txns++;
 	binder_inner_proc_unlock(proc);
-	binder_node_unlock(node);
+	if (pending_async)
+		binder_node_unlock(node);
+
+	/*
+	 * Wake after releasing all spinlocks.  Selected threads hold a
+	 * tmpref until after the wakeup; supplied threads are already
+	 * protected by the caller's tmpref.  If no thread was selected,
+	 * wake pollers through the per-process wait queue.
+	 */
+	if (!pending_async) {
+		if (thread) {
+			binder_walt_mark_low_latency(thread);
+			if (!oneway)
+				wake_up_interruptible_sync(&thread->wait);
+			else
+				wake_up_interruptible(&thread->wait);
+		} else if (!oneway) {
+			wake_up_interruptible_sync(&proc->poll_wait);
+		} else {
+			wake_up_interruptible(&proc->poll_wait);
+		}
+	}
+
+	if (selected)
+		binder_thread_dec_tmpref(thread);
 
 	/*
 	 * To reduce potential contention, free the outdated transaction and
@@ -2977,6 +3401,21 @@ static int binder_proc_transaction(struct binder_transaction *t,
 	}
 
 	return 0;
+
+err_selected:
+	binder_inner_proc_unlock(proc);
+	if (pending_async)
+		binder_node_unlock(node);
+	/* The thread was removed from waiting_threads; do not leave it asleep. */
+	wake_up_interruptible(&thread->wait);
+	binder_thread_dec_tmpref(thread);
+	return ret;
+
+err_unlock:
+	binder_inner_proc_unlock(proc);
+	if (pending_async)
+		binder_node_unlock(node);
+	return ret;
 }
 
 /**
@@ -3068,10 +3507,10 @@ static void binder_transaction(struct binder_proc *proc,
 	strscpy(e->context_name, proc->context->name, BINDERFS_MAX_NAME);
 
 	if (reply) {
-		binder_inner_proc_lock(proc);
+		binder_thread_lock(thread);
 		in_reply_to = thread->transaction_stack;
 		if (in_reply_to == NULL) {
-			binder_inner_proc_unlock(proc);
+			binder_thread_unlock(thread);
 			binder_user_error("%d:%d got reply transaction with no transaction stack\n",
 					  proc->pid, thread->pid);
 			return_error = BR_FAILED_REPLY;
@@ -3088,7 +3527,7 @@ static void binder_transaction(struct binder_proc *proc,
 				in_reply_to->to_thread ?
 				in_reply_to->to_thread->pid : 0);
 			spin_unlock(&in_reply_to->lock);
-			binder_inner_proc_unlock(proc);
+			binder_thread_unlock(thread);
 			return_error = BR_FAILED_REPLY;
 			return_error_param = -EPROTO;
 			return_error_line = __LINE__;
@@ -3096,7 +3535,7 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_bad_call_stack;
 		}
 		thread->transaction_stack = in_reply_to->to_parent;
-		binder_inner_proc_unlock(proc);
+		binder_thread_unlock(thread);
 		target_thread = binder_get_txn_from_and_acq_inner(in_reply_to);
 		if (target_thread == NULL) {
 			/* annotation for sparse */
@@ -3105,12 +3544,14 @@ static void binder_transaction(struct binder_proc *proc,
 			return_error_line = __LINE__;
 			goto err_dead_binder;
 		}
+		binder_thread_lock(target_thread);
 		if (target_thread->transaction_stack != in_reply_to) {
 			binder_user_error("%d:%d got reply transaction with bad target transaction stack %d, expected %d\n",
 				proc->pid, thread->pid,
 				target_thread->transaction_stack ?
 				target_thread->transaction_stack->debug_id : 0,
 				in_reply_to->debug_id);
+			binder_thread_unlock(target_thread);
 			binder_inner_proc_unlock(target_thread->proc);
 			return_error = BR_FAILED_REPLY;
 			return_error_param = -EPROTO;
@@ -3119,6 +3560,7 @@ static void binder_transaction(struct binder_proc *proc,
 			target_thread = NULL;
 			goto err_dead_binder;
 		}
+		binder_thread_unlock(target_thread);
 		target_proc = target_thread->proc;
 		target_proc->tmp_ref++;
 		binder_inner_proc_unlock(target_thread->proc);
@@ -3133,7 +3575,7 @@ static void binder_transaction(struct binder_proc *proc,
 			 * stays alive until the transaction is
 			 * done.
 			 */
-			binder_proc_lock(proc);
+			binder_proc_read_lock(proc);
 			ref = binder_get_ref_olocked(proc, tr->target.handle,
 						     true);
 			if (ref) {
@@ -3145,17 +3587,18 @@ static void binder_transaction(struct binder_proc *proc,
 						  proc->pid, thread->pid);
 				return_error = BR_FAILED_REPLY;
 			}
-			binder_proc_unlock(proc);
+			binder_proc_read_unlock(proc);
 		} else {
-			mutex_lock(&context->context_mgr_node_lock);
-			target_node = context->binder_context_mgr_node;
+			rcu_read_lock();
+			target_node = rcu_dereference(
+					context->binder_context_mgr_node);
 			if (target_node)
 				target_node = binder_get_node_refs_for_txn(
 						target_node, &target_proc,
 						&return_error);
 			else
 				return_error = BR_DEAD_REPLY;
-			mutex_unlock(&context->context_mgr_node_lock);
+			rcu_read_unlock();
 			if (target_node && target_proc->pid == proc->pid) {
 				binder_user_error("%d:%d got transaction to context manager from process owning it\n",
 						  proc->pid, thread->pid);
@@ -3181,7 +3624,7 @@ static void binder_transaction(struct binder_proc *proc,
 			return_error_line = __LINE__;
 			goto err_invalid_target_handle;
 		}
-		binder_inner_proc_lock(proc);
+		binder_thread_lock(thread);
 
 		w = list_first_entry_or_null(&thread->todo,
 					     struct binder_work, entry);
@@ -3198,7 +3641,7 @@ static void binder_transaction(struct binder_proc *proc,
 			 */
 			binder_user_error("%d:%d new transaction not allowed when there is a transaction on thread todo\n",
 					  proc->pid, thread->pid);
-			binder_inner_proc_unlock(proc);
+			binder_thread_unlock(thread);
 			return_error = BR_FAILED_REPLY;
 			return_error_param = -EPROTO;
 			return_error_line = __LINE__;
@@ -3217,7 +3660,7 @@ static void binder_transaction(struct binder_proc *proc,
 					tmp->to_thread ?
 					tmp->to_thread->pid : 0);
 				spin_unlock(&tmp->lock);
-				binder_inner_proc_unlock(proc);
+				binder_thread_unlock(thread);
 				return_error = BR_FAILED_REPLY;
 				return_error_param = -EPROTO;
 				return_error_line = __LINE__;
@@ -3239,7 +3682,7 @@ static void binder_transaction(struct binder_proc *proc,
 				tmp = tmp->from_parent;
 			}
 		}
-		binder_inner_proc_unlock(proc);
+		binder_thread_unlock(thread);
 	}
 	if (target_thread)
 		e->to_thread = target_thread->pid;
@@ -3693,8 +4136,10 @@ static void binder_transaction(struct binder_proc *proc,
 			goto err_dead_proc_or_thread;
 		}
 		BUG_ON(t->buffer->async_transaction != 0);
+		binder_thread_lock(target_thread);
 		binder_pop_transaction_ilocked(target_thread, in_reply_to);
-		binder_enqueue_thread_work_ilocked(target_thread, &t->work);
+		__binder_enqueue_thread_work_locked(target_thread, &t->work);
+		binder_thread_unlock(target_thread);
 		target_proc->outstanding_txns++;
 		binder_inner_proc_unlock(target_proc);
 		if (in_reply_to->is_nested) {
@@ -3710,6 +4155,7 @@ static void binder_transaction(struct binder_proc *proc,
 	} else if (!(t->flags & TF_ONE_WAY)) {
 		BUG_ON(t->buffer->async_transaction != 0);
 		binder_inner_proc_lock(proc);
+		binder_thread_lock(thread);
 		/*
 		 * Defer the TRANSACTION_COMPLETE, so we don't return to
 		 * userspace immediately; this allows the target process to
@@ -3717,17 +4163,20 @@ static void binder_transaction(struct binder_proc *proc,
 		 * latency. We will then return the TRANSACTION_COMPLETE when
 		 * the target replies (or there is an error).
 		 */
-		binder_enqueue_deferred_thread_work_ilocked(thread, tcomplete);
+		__binder_enqueue_deferred_thread_work_locked(thread, tcomplete);
 		t->need_reply = 1;
 		t->from_parent = thread->transaction_stack;
 		thread->transaction_stack = t;
+		binder_thread_unlock(thread);
 		binder_inner_proc_unlock(proc);
 		return_error = binder_proc_transaction(t,
 				target_proc, target_thread);
 		if (return_error) {
-			binder_inner_proc_lock(proc);
-			binder_pop_transaction_ilocked(thread, t);
-			binder_inner_proc_unlock(proc);
+			binder_thread_lock(thread);
+			BUG_ON(thread->transaction_stack != t);
+			thread->transaction_stack = t->from_parent;
+			t->from = NULL;
+			binder_thread_unlock(thread);
 			goto err_dead_proc_or_thread;
 		}
 	} else {
@@ -3817,15 +4266,19 @@ err_invalid_target_handle:
 		WRITE_ONCE(fe->debug_id_done, t_debug_id);
 	}
 
+	binder_thread_lock(thread);
 	BUG_ON(thread->return_error.cmd != BR_OK);
+	if (in_reply_to)
+		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
+	else
+		thread->return_error.cmd = return_error;
+	binder_thread_unlock(thread);
 	if (in_reply_to) {
 		trace_android_vh_binder_restore_priority(in_reply_to, current);
 		binder_restore_priority(thread, &in_reply_to->saved_priority);
-		thread->return_error.cmd = BR_TRANSACTION_COMPLETE;
 		binder_enqueue_thread_work(thread, &thread->return_error.work);
 		binder_send_failed_reply(in_reply_to, return_error);
 	} else {
-		thread->return_error.cmd = return_error;
 		binder_enqueue_thread_work(thread, &thread->return_error.work);
 	}
 }
@@ -3837,7 +4290,9 @@ binder_request_freeze_notification(struct binder_proc *proc,
 {
 	struct binder_ref_freeze *freeze;
 	struct binder_ref *ref;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	freeze = kzalloc(sizeof(*freeze), GFP_KERNEL);
 	if (!freeze)
 		return -ENOMEM;
@@ -3873,12 +4328,13 @@ binder_request_freeze_notification(struct binder_proc *proc,
 
 		binder_inner_proc_lock(proc);
 		binder_enqueue_work_ilocked(&freeze->work, &proc->todo);
-		binder_wakeup_proc_ilocked(proc);
+		binder_wakeup_arm_ilocked(&wake, proc, false);
 		binder_inner_proc_unlock(proc);
 	}
 
 	binder_node_unlock(ref->node);
 	binder_proc_unlock(proc);
+	binder_wakeup_finish(&wake);
 	return 0;
 }
 
@@ -3889,7 +4345,9 @@ binder_clear_freeze_notification(struct binder_proc *proc,
 {
 	struct binder_ref_freeze *freeze;
 	struct binder_ref *ref;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_proc_lock(proc);
 	ref = binder_get_ref_olocked(proc, handle_cookie->handle, false);
 	if (!ref) {
@@ -3931,13 +4389,14 @@ binder_clear_freeze_notification(struct binder_proc *proc,
 	freeze->work.type = BINDER_WORK_CLEAR_FREEZE_NOTIFICATION;
 	if (list_empty(&freeze->work.entry)) {
 		binder_enqueue_work_ilocked(&freeze->work, &proc->todo);
-		binder_wakeup_proc_ilocked(proc);
+		binder_wakeup_arm_ilocked(&wake, proc, false);
 	} else if (freeze->sent) {
 		freeze->resend = true;
 	}
 	binder_inner_proc_unlock(proc);
 	binder_node_unlock(ref->node);
 	binder_proc_unlock(proc);
+	binder_wakeup_finish(&wake);
 	return 0;
 }
 
@@ -3948,7 +4407,9 @@ binder_freeze_notification_done(struct binder_proc *proc,
 {
 	struct binder_ref_freeze *freeze = NULL;
 	struct binder_work *w;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_inner_proc_lock(proc);
 	list_for_each_entry(w, &proc_wrapper(proc)->delivered_freeze, entry) {
 		struct binder_ref_freeze *tmp_freeze =
@@ -3970,9 +4431,10 @@ binder_freeze_notification_done(struct binder_proc *proc,
 	if (freeze->resend) {
 		freeze->resend = false;
 		binder_enqueue_work_ilocked(&freeze->work, &proc->todo);
-		binder_wakeup_proc_ilocked(proc);
+		binder_wakeup_arm_ilocked(&wake, proc, false);
 	}
 	binder_inner_proc_unlock(proc);
+	binder_wakeup_finish(&wake);
 	return 0;
 }
 
@@ -4001,7 +4463,9 @@ binder_free_buf(struct binder_proc *proc,
 	if (buffer->async_transaction && buffer->target_node) {
 		struct binder_node *buf_node;
 		struct binder_work *w;
+		struct binder_wakeup wake;
 
+		binder_wakeup_init(&wake);
 		buf_node = buffer->target_node;
 		binder_node_inner_lock(buf_node);
 		BUG_ON(!buf_node->has_async_transaction);
@@ -4013,9 +4477,10 @@ binder_free_buf(struct binder_proc *proc,
 		} else {
 			binder_enqueue_work_ilocked(
 					w, &proc->todo);
-			binder_wakeup_proc_ilocked(proc);
+			binder_wakeup_arm_ilocked(&wake, proc, false);
 		}
 		binder_node_inner_unlock(buf_node);
+		binder_wakeup_finish(&wake);
 	}
 	trace_binder_transaction_buffer_release(buffer);
 	binder_release_entire_buffer(proc, thread, buffer, is_failure);
@@ -4033,15 +4498,15 @@ static int binder_thread_write(struct binder_proc *proc,
 	void __user *ptr = buffer + *consumed;
 	void __user *end = buffer + size;
 
-	while (ptr < end && thread->return_error.cmd == BR_OK) {
+	while (ptr < end && READ_ONCE(thread->return_error.cmd) == BR_OK) {
 		int ret;
 
 		if (get_user(cmd, (uint32_t __user *)ptr))
 			return -EFAULT;
 		ptr += sizeof(uint32_t);
 		trace_binder_command(cmd);
-		if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.bc)) {
-			atomic_inc(&binder_stats.bc[_IOC_NR(cmd)]);
+		if (_IOC_NR(cmd) < ARRAY_SIZE(((struct binder_stats *)0)->bc)) {
+			atomic_inc(&this_cpu_ptr(&binder_stats_pcpu)->bc[_IOC_NR(cmd)]);
 			atomic_inc(&proc->stats.bc[_IOC_NR(cmd)]);
 			atomic_inc(&thread->stats.bc[_IOC_NR(cmd)]);
 		}
@@ -4063,13 +4528,19 @@ static int binder_thread_write(struct binder_proc *proc,
 			ret = -1;
 			if (increment && !target) {
 				struct binder_node *ctx_mgr_node;
-				mutex_lock(&context->context_mgr_node_lock);
-				ctx_mgr_node = context->binder_context_mgr_node;
+
+				rcu_read_lock();
+				ctx_mgr_node = rcu_dereference(
+						context->binder_context_mgr_node);
 				if (ctx_mgr_node)
+					binder_inc_node_tmpref(ctx_mgr_node);
+				rcu_read_unlock();
+				if (ctx_mgr_node) {
 					ret = binder_inc_ref_for_node(
 							proc, ctx_mgr_node,
 							strong, NULL, &rdata);
-				mutex_unlock(&context->context_mgr_node_lock);
+					binder_put_node(ctx_mgr_node);
+				}
 			}
 			if (ret)
 				ret = binder_update_ref_for_handle(
@@ -4114,7 +4585,9 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_uintptr_t cookie;
 			struct binder_node *node;
 			bool free_node;
+			struct binder_wakeup wake;
 
+			binder_wakeup_init(&wake);
 			if (get_user(node_ptr, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(binder_uintptr_t);
@@ -4164,7 +4637,7 @@ static int binder_thread_write(struct binder_proc *proc,
 				node->pending_weak_ref = 0;
 			}
 			free_node = binder_dec_node_nilocked(node,
-					cmd == BC_ACQUIRE_DONE, 0);
+					cmd == BC_ACQUIRE_DONE, 0, &wake);
 			WARN_ON(free_node);
 			binder_debug(BINDER_DEBUG_USER_REFS,
 				     "%d:%d %s node %d ls %d lw %d tr %d\n",
@@ -4173,6 +4646,7 @@ static int binder_thread_write(struct binder_proc *proc,
 				     node->debug_id, node->local_strong_refs,
 				     node->local_weak_refs, node->tmp_refs);
 			binder_node_inner_unlock(node);
+			binder_wakeup_finish(&wake);
 			binder_put_node(node);
 			break;
 		}
@@ -4212,6 +4686,15 @@ static int binder_thread_write(struct binder_proc *proc,
 				     proc->pid, thread->pid, (u64)data_ptr,
 				     buffer->debug_id,
 				     buffer->transaction ? "active" : "finished");
+			/*
+			 * binder_alloc_prepare_to_free() and
+			 * binder_alloc_free_buf() take alloc->mutex separately.
+			 * The transaction/buffer release below acquires outer,
+			 * node and inner locks and may drop the last reference to
+			 * another process, whose teardown takes its own allocator
+			 * mutex.  Holding alloc->mutex across that release would
+			 * create a cross-process lock ordering inversion.
+			 */
 			binder_free_buf(proc, thread, buffer, false);
 			break;
 		}
@@ -4244,37 +4727,47 @@ static int binder_thread_write(struct binder_proc *proc,
 				     "%d:%d BC_REGISTER_LOOPER\n",
 				     proc->pid, thread->pid);
 			binder_inner_proc_lock(proc);
+			binder_thread_lock(thread);
 			if (thread->looper & BINDER_LOOPER_STATE_ENTERED) {
-				thread->looper |= BINDER_LOOPER_STATE_INVALID;
+				thread->looper |= BINDER_LOOPER_STATE_INVALID |
+						  BINDER_LOOPER_STATE_REGISTERED;
+				binder_thread_unlock(thread);
 				binder_user_error("%d:%d ERROR: BC_REGISTER_LOOPER called after BC_ENTER_LOOPER\n",
 					proc->pid, thread->pid);
 			} else if (proc->requested_threads == 0) {
-				thread->looper |= BINDER_LOOPER_STATE_INVALID;
+				thread->looper |= BINDER_LOOPER_STATE_INVALID |
+						  BINDER_LOOPER_STATE_REGISTERED;
+				binder_thread_unlock(thread);
 				binder_user_error("%d:%d ERROR: BC_REGISTER_LOOPER called without request\n",
 					proc->pid, thread->pid);
 			} else {
 				proc->requested_threads--;
 				proc->requested_threads_started++;
+				thread->looper |= BINDER_LOOPER_STATE_REGISTERED;
+				binder_thread_unlock(thread);
 			}
-			thread->looper |= BINDER_LOOPER_STATE_REGISTERED;
 			binder_inner_proc_unlock(proc);
 			break;
 		case BC_ENTER_LOOPER:
 			binder_debug(BINDER_DEBUG_THREADS,
 				     "%d:%d BC_ENTER_LOOPER\n",
 				     proc->pid, thread->pid);
+			binder_thread_lock(thread);
 			if (thread->looper & BINDER_LOOPER_STATE_REGISTERED) {
 				thread->looper |= BINDER_LOOPER_STATE_INVALID;
 				binder_user_error("%d:%d ERROR: BC_ENTER_LOOPER called after BC_REGISTER_LOOPER\n",
 					proc->pid, thread->pid);
 			}
 			thread->looper |= BINDER_LOOPER_STATE_ENTERED;
+			binder_thread_unlock(thread);
 			break;
 		case BC_EXIT_LOOPER:
 			binder_debug(BINDER_DEBUG_THREADS,
 				     "%d:%d BC_EXIT_LOOPER\n",
 				     proc->pid, thread->pid);
+			binder_thread_lock(thread);
 			thread->looper |= BINDER_LOOPER_STATE_EXITED;
+			binder_thread_unlock(thread);
 			break;
 
 		case BC_REQUEST_DEATH_NOTIFICATION:
@@ -4283,7 +4776,10 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_uintptr_t cookie;
 			struct binder_ref *ref;
 			struct binder_ref_death *death = NULL;
+			struct binder_wakeup wake;
+			bool wake_self = false;
 
+			binder_wakeup_init(&wake);
 			if (get_user(target, (uint32_t __user *)ptr))
 				return -EFAULT;
 			ptr += sizeof(uint32_t);
@@ -4297,9 +4793,11 @@ static int binder_thread_write(struct binder_proc *proc,
 				 */
 				death = kzalloc(sizeof(*death), GFP_KERNEL);
 				if (death == NULL) {
+					binder_thread_lock(thread);
 					WARN_ON(thread->return_error.cmd !=
 						BR_OK);
 					thread->return_error.cmd = BR_ERROR;
+					binder_thread_unlock(thread);
 					binder_enqueue_thread_work(
 						thread,
 						&thread->return_error.work);
@@ -4354,7 +4852,7 @@ static int binder_thread_write(struct binder_proc *proc,
 					binder_inner_proc_lock(proc);
 					binder_enqueue_work_ilocked(
 						&ref->death->work, &proc->todo);
-					binder_wakeup_proc_ilocked(proc);
+					binder_wakeup_arm_ilocked(&wake, proc, false);
 					binder_inner_proc_unlock(proc);
 				}
 			} else {
@@ -4379,18 +4877,22 @@ static int binder_thread_write(struct binder_proc *proc,
 				binder_inner_proc_lock(proc);
 				if (list_empty(&death->work.entry)) {
 					death->work.type = BINDER_WORK_CLEAR_DEATH_NOTIFICATION;
+					binder_thread_lock(thread);
 					if (thread->looper &
 					    (BINDER_LOOPER_STATE_REGISTERED |
-					     BINDER_LOOPER_STATE_ENTERED))
-						binder_enqueue_thread_work_ilocked(
+					     BINDER_LOOPER_STATE_ENTERED)) {
+						wake_self =
+							__binder_enqueue_thread_work_locked(
 								thread,
 								&death->work);
-					else {
+						binder_thread_unlock(thread);
+					} else {
+						binder_thread_unlock(thread);
 						binder_enqueue_work_ilocked(
 								&death->work,
 								&proc->todo);
-						binder_wakeup_proc_ilocked(
-								proc);
+						binder_wakeup_arm_ilocked(
+								&wake, proc, false);
 					}
 				} else {
 					BUG_ON(death->work.type != BINDER_WORK_DEAD_BINDER);
@@ -4400,12 +4902,18 @@ static int binder_thread_write(struct binder_proc *proc,
 			}
 			binder_node_unlock(ref->node);
 			binder_proc_unlock(proc);
+			binder_wakeup_finish(&wake);
+			if (wake_self)
+				binder_wakeup_self_if_poll(thread);
 		} break;
 		case BC_DEAD_BINDER_DONE: {
 			struct binder_work *w;
 			binder_uintptr_t cookie;
 			struct binder_ref_death *death = NULL;
+			struct binder_wakeup wake;
+			bool wake_self = false;
 
+			binder_wakeup_init(&wake);
 			if (get_user(cookie, (binder_uintptr_t __user *)ptr))
 				return -EFAULT;
 
@@ -4436,19 +4944,26 @@ static int binder_thread_write(struct binder_proc *proc,
 			binder_dequeue_work_ilocked(&death->work);
 			if (death->work.type == BINDER_WORK_DEAD_BINDER_AND_CLEAR) {
 				death->work.type = BINDER_WORK_CLEAR_DEATH_NOTIFICATION;
+				binder_thread_lock(thread);
 				if (thread->looper &
 					(BINDER_LOOPER_STATE_REGISTERED |
-					 BINDER_LOOPER_STATE_ENTERED))
-					binder_enqueue_thread_work_ilocked(
-						thread, &death->work);
-				else {
+					 BINDER_LOOPER_STATE_ENTERED)) {
+					wake_self =
+						__binder_enqueue_thread_work_locked(
+							thread, &death->work);
+					binder_thread_unlock(thread);
+				} else {
+					binder_thread_unlock(thread);
 					binder_enqueue_work_ilocked(
 							&death->work,
 							&proc->todo);
-					binder_wakeup_proc_ilocked(proc);
+					binder_wakeup_arm_ilocked(&wake, proc, false);
 				}
 			}
 			binder_inner_proc_unlock(proc);
+			binder_wakeup_finish(&wake);
+			if (wake_self)
+				binder_wakeup_self_if_poll(thread);
 		} break;
 
 		case BC_REQUEST_FREEZE_NOTIFICATION: {
@@ -4503,8 +5018,8 @@ static void binder_stat_br(struct binder_proc *proc,
 			   struct binder_thread *thread, uint32_t cmd)
 {
 	trace_binder_return(cmd);
-	if (_IOC_NR(cmd) < ARRAY_SIZE(binder_stats.br)) {
-		atomic_inc(&binder_stats.br[_IOC_NR(cmd)]);
+	if (_IOC_NR(cmd) < ARRAY_SIZE(((struct binder_stats *)0)->br)) {
+		atomic_inc(&this_cpu_ptr(&binder_stats_pcpu)->br[_IOC_NR(cmd)]);
 		atomic_inc(&proc->stats.br[_IOC_NR(cmd)]);
 		atomic_inc(&thread->stats.br[_IOC_NR(cmd)]);
 	}
@@ -4647,6 +5162,8 @@ static int binder_thread_read(struct binder_proc *proc,
 
 	int ret = 0;
 	int wait_for_proc_work;
+	int looper;
+	bool has_stack, has_todo;
 
 	if (*consumed == 0) {
 		if (put_user(BR_NOOP, (uint32_t __user *)ptr))
@@ -4659,16 +5176,19 @@ retry:
 	wait_for_proc_work = binder_available_for_proc_work_ilocked(thread);
 	binder_inner_proc_unlock(proc);
 
+	binder_thread_lock(thread);
 	thread->looper |= BINDER_LOOPER_STATE_WAITING;
+	looper = thread->looper;
+	has_stack = !!thread->transaction_stack;
+	has_todo = !list_empty(&thread->todo);
+	binder_thread_unlock(thread);
 
-	trace_binder_wait_for_work(wait_for_proc_work,
-				   !!thread->transaction_stack,
-				   !binder_worklist_empty(proc, &thread->todo));
+	trace_binder_wait_for_work(wait_for_proc_work, has_stack, has_todo);
 	if (wait_for_proc_work) {
-		if (!(thread->looper & (BINDER_LOOPER_STATE_REGISTERED |
-					BINDER_LOOPER_STATE_ENTERED))) {
+		if (!(looper & (BINDER_LOOPER_STATE_REGISTERED |
+				BINDER_LOOPER_STATE_ENTERED))) {
 			binder_user_error("%d:%d ERROR: Thread waiting for process work before calling BC_REGISTER_LOOPER or BC_ENTER_LOOPER (state %x)\n",
-				proc->pid, thread->pid, thread->looper);
+				proc->pid, thread->pid, looper);
 			wait_event_interruptible(binder_user_error_wait,
 						 binder_stop_on_user_error < 2);
 		}
@@ -4683,7 +5203,9 @@ retry:
 		ret = binder_wait_for_work(thread, wait_for_proc_work);
 	}
 
+	binder_thread_lock(thread);
 	thread->looper &= ~BINDER_LOOPER_STATE_WAITING;
+	binder_thread_unlock(thread);
 
 	if (ret)
 		return ret;
@@ -4699,27 +5221,32 @@ retry:
 		size_t trsize = sizeof(*trd);
 
 		binder_inner_proc_lock(proc);
+		binder_thread_lock(thread);
 		if (!binder_worklist_empty_ilocked(&thread->todo))
 			list = &thread->todo;
 		else if (!binder_worklist_empty_ilocked(&proc->todo) &&
 			   wait_for_proc_work)
 			list = &proc->todo;
 		else {
+			binder_thread_unlock(thread);
 			binder_inner_proc_unlock(proc);
 
 			/* no data added */
-			if (ptr - buffer == 4 && !thread->looper_need_return)
+			if (ptr - buffer == 4 &&
+			    !READ_ONCE(thread->looper_need_return))
 				goto retry;
 			break;
 		}
 
 		if (end - ptr < sizeof(tr) + 4) {
+			binder_thread_unlock(thread);
 			binder_inner_proc_unlock(proc);
 			break;
 		}
 		w = binder_dequeue_work_head_ilocked(list);
 		if (binder_worklist_empty_ilocked(&thread->todo))
 			thread->process_todo = false;
+		binder_thread_unlock(thread);
 
 		switch (w->type) {
 		case BINDER_WORK_TRANSACTION: {
@@ -5048,11 +5575,11 @@ retry:
 			binder_thread_dec_tmpref(t_from);
 		t->buffer->allow_user_free = 1;
 		if (cmd != BR_REPLY && !(t->flags & TF_ONE_WAY)) {
-			binder_inner_proc_lock(thread->proc);
+			binder_thread_lock(thread);
 			t->to_parent = thread->transaction_stack;
 			t->to_thread = thread;
 			thread->transaction_stack = t;
-			binder_inner_proc_unlock(thread->proc);
+			binder_thread_unlock(thread);
 		} else {
 			binder_free_transaction(t);
 		}
@@ -5063,6 +5590,7 @@ done:
 
 	*consumed = ptr - buffer;
 	binder_inner_proc_lock(proc);
+	binder_thread_lock(thread);
 	if (proc->requested_threads == 0 &&
 	    list_empty(&thread->proc->waiting_threads) &&
 	    proc->requested_threads_started < proc->max_threads &&
@@ -5070,6 +5598,7 @@ done:
 	     BINDER_LOOPER_STATE_ENTERED)) /* the user-space code fails to */
 	     /*spawn a new thread if we leave this out */) {
 		proc->requested_threads++;
+		binder_thread_unlock(thread);
 		binder_inner_proc_unlock(proc);
 		binder_debug(BINDER_DEBUG_THREADS,
 			     "%d:%d BR_SPAWN_LOOPER\n",
@@ -5077,78 +5606,100 @@ done:
 		if (put_user(BR_SPAWN_LOOPER, (uint32_t __user *)buffer))
 			return -EFAULT;
 		binder_stat_br(proc, thread, BR_SPAWN_LOOPER);
-	} else
+	} else {
+		binder_thread_unlock(thread);
 		binder_inner_proc_unlock(proc);
+	}
 	return 0;
+}
+
+static void binder_release_work_one(struct binder_work *w)
+{
+	enum binder_work_type wtype = w->type;
+
+	switch (wtype) {
+	case BINDER_WORK_TRANSACTION: {
+		struct binder_transaction *t;
+
+		t = container_of(w, struct binder_transaction, work);
+
+		binder_cleanup_transaction(t, "process died.",
+					   BR_DEAD_REPLY);
+	} break;
+	case BINDER_WORK_RETURN_ERROR: {
+		struct binder_error *e = container_of(
+				w, struct binder_error, work);
+
+		binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
+			"undelivered TRANSACTION_ERROR: %u\n",
+			e->cmd);
+	} break;
+	case BINDER_WORK_TRANSACTION_ONEWAY_SPAM_SUSPECT:
+	case BINDER_WORK_TRANSACTION_COMPLETE: {
+		binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
+			"undelivered TRANSACTION_COMPLETE\n");
+		kfree(w);
+		binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
+	} break;
+	case BINDER_WORK_DEAD_BINDER_AND_CLEAR:
+	case BINDER_WORK_CLEAR_DEATH_NOTIFICATION: {
+		struct binder_ref_death *death;
+
+		death = container_of(w, struct binder_ref_death, work);
+		binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
+			"undelivered death notification, %016llx\n",
+			(u64)death->cookie);
+		kfree(death);
+		binder_stats_deleted(BINDER_STAT_DEATH);
+	} break;
+	case BINDER_WORK_NODE:
+		break;
+	case BINDER_WORK_CLEAR_FREEZE_NOTIFICATION: {
+		struct binder_ref_freeze *freeze;
+
+		freeze = container_of(w, struct binder_ref_freeze, work);
+		binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
+			     "undelivered freeze notification, %016llx\n",
+			     (u64)freeze->cookie);
+		kfree(freeze);
+	} break;
+	default:
+		pr_err("unexpected work type, %d, not freed\n",
+		       wtype);
+		break;
+	}
 }
 
 static void binder_release_work(struct binder_proc *proc,
 				struct list_head *list)
 {
 	struct binder_work *w;
-	enum binder_work_type wtype;
 
 	while (1) {
 		binder_inner_proc_lock(proc);
 		w = binder_dequeue_work_head_ilocked(list);
-		wtype = w ? w->type : 0;
 		binder_inner_proc_unlock(proc);
 		if (!w)
 			return;
-
-		switch (wtype) {
-		case BINDER_WORK_TRANSACTION: {
-			struct binder_transaction *t;
-
-			t = container_of(w, struct binder_transaction, work);
-
-			binder_cleanup_transaction(t, "process died.",
-						   BR_DEAD_REPLY);
-		} break;
-		case BINDER_WORK_RETURN_ERROR: {
-			struct binder_error *e = container_of(
-					w, struct binder_error, work);
-
-			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
-				"undelivered TRANSACTION_ERROR: %u\n",
-				e->cmd);
-		} break;
-		case BINDER_WORK_TRANSACTION_ONEWAY_SPAM_SUSPECT:
-		case BINDER_WORK_TRANSACTION_COMPLETE: {
-			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
-				"undelivered TRANSACTION_COMPLETE\n");
-			kfree(w);
-			binder_stats_deleted(BINDER_STAT_TRANSACTION_COMPLETE);
-		} break;
-		case BINDER_WORK_DEAD_BINDER_AND_CLEAR:
-		case BINDER_WORK_CLEAR_DEATH_NOTIFICATION: {
-			struct binder_ref_death *death;
-
-			death = container_of(w, struct binder_ref_death, work);
-			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
-				"undelivered death notification, %016llx\n",
-				(u64)death->cookie);
-			kfree(death);
-			binder_stats_deleted(BINDER_STAT_DEATH);
-		} break;
-		case BINDER_WORK_NODE:
-			break;
-		case BINDER_WORK_CLEAR_FREEZE_NOTIFICATION: {
-			struct binder_ref_freeze *freeze;
-
-			freeze = container_of(w, struct binder_ref_freeze, work);
-			binder_debug(BINDER_DEBUG_DEAD_TRANSACTION,
-				     "undelivered freeze notification, %016llx\n",
-				     (u64)freeze->cookie);
-			kfree(freeze);
-		} break;
-		default:
-			pr_err("unexpected work type, %d, not freed\n",
-			       wtype);
-			break;
-		}
+		binder_release_work_one(w);
 	}
+}
 
+static void binder_release_thread_work(struct binder_proc *proc,
+				       struct binder_thread *thread)
+{
+	struct binder_work *w;
+
+	while (1) {
+		binder_inner_proc_lock(proc);
+		binder_thread_lock(thread);
+		w = binder_dequeue_work_head_ilocked(&thread->todo);
+		binder_thread_unlock(thread);
+		binder_inner_proc_unlock(proc);
+		if (!w)
+			return;
+		binder_release_work_one(w);
+	}
 }
 
 static struct binder_thread *binder_get_thread_ilocked(
@@ -5180,16 +5731,18 @@ static struct binder_thread *binder_get_thread_ilocked(
 	atomic_set(&thread->tmp_ref, 0);
 	init_waitqueue_head(&thread->wait);
 	INIT_LIST_HEAD(&thread->todo);
-	rb_link_node(&thread->rb_node, parent, p);
-	rb_insert_color(&thread->rb_node, &proc->threads);
+	spin_lock_init(&thread->lock);
 	thread->looper_need_return = true;
 	thread->return_error.work.type = BINDER_WORK_RETURN_ERROR;
 	thread->return_error.cmd = BR_OK;
 	thread->reply_error.work.type = BINDER_WORK_RETURN_ERROR;
 	thread->reply_error.cmd = BR_OK;
+	rb_link_node(&thread->rb_node, parent, p);
+	rb_insert_color(&thread->rb_node, &proc->threads);
 	spin_lock_init(&thread->prio_lock);
 	thread->prio_state = BINDER_PRIO_SET;
 	INIT_LIST_HEAD(&new_thread->waiting_thread_node);
+	INIT_LIST_HEAD(&thread->releasing_node);
 	return thread;
 }
 
@@ -5253,6 +5806,7 @@ static int binder_thread_release(struct binder_proc *proc,
 	struct binder_transaction *send_reply = NULL;
 	int active_transactions = 0;
 	struct binder_transaction *last_t = NULL;
+	bool is_poll;
 
 	binder_inner_proc_lock(thread->proc);
 	/*
@@ -5268,7 +5822,15 @@ static int binder_thread_release(struct binder_proc *proc,
 	 */
 	atomic_inc(&thread->tmp_ref);
 	rb_erase(&thread->rb_node, &proc->threads);
+	/*
+	 * Keep the dead thread discoverable while its todo list is still
+	 * pending so node-work queuing checks cannot miss work on it.
+	 */
+	list_add_tail(&thread->releasing_node, &proc->releasing_threads);
+	binder_thread_lock(thread);
 	t = thread->transaction_stack;
+	is_poll = !!(thread->looper & BINDER_LOOPER_STATE_POLL);
+	binder_thread_unlock(thread);
 	if (t) {
 		spin_lock(&t->lock);
 		if (t->to_thread == thread)
@@ -5310,28 +5872,36 @@ static int binder_thread_release(struct binder_proc *proc,
 	/* annotation for sparse, lock not acquired in last iteration above */
 	__release(&t->lock);
 
-	/*
-	 * If this thread used poll, make sure we remove the waitqueue from any
-	 * poll data structures holding it.
-	 */
-	if (thread->looper & BINDER_LOOPER_STATE_POLL)
+	if (is_poll) {
+		binder_inner_proc_unlock(thread->proc);
+
+		/*
+		 * If this thread used poll, make sure we remove the waitqueue
+		 * from any poll data structures holding it.  The thread has
+		 * already been removed from proc->threads above, so no new poll
+		 * waiter can be added to thread->wait after this point.
+		 */
 		wake_up_pollfree(&thread->wait);
 
-	binder_inner_proc_unlock(thread->proc);
-
-	/*
-	 * This is needed to avoid races between wake_up_pollfree() above and
-	 * someone else removing the last entry from the queue for other reasons
-	 * (e.g. ep_remove_wait_queue() being called due to an epoll file
-	 * descriptor being closed).  Such other users hold an RCU read lock, so
-	 * we can be sure they're done after we call synchronize_rcu().
-	 */
-	if (thread->looper & BINDER_LOOPER_STATE_POLL)
+		/*
+		 * This is needed to avoid races between wake_up_pollfree() above
+		 * and someone else removing the last entry from the queue for
+		 * other reasons (e.g. ep_remove_wait_queue() being called due to
+		 * an epoll file descriptor being closed).  Such other users hold
+		 * an RCU read lock, so we can be sure they're done after we call
+		 * synchronize_rcu().
+		 */
 		synchronize_rcu();
+	} else {
+		binder_inner_proc_unlock(thread->proc);
+	}
 
 	if (send_reply)
 		binder_send_failed_reply(send_reply, BR_DEAD_REPLY);
-	binder_release_work(proc, &thread->todo);
+	binder_release_thread_work(proc, thread);
+	binder_inner_proc_lock(proc);
+	list_del_init(&thread->releasing_node);
+	binder_inner_proc_unlock(proc);
 	binder_thread_dec_tmpref(thread);
 	return active_transactions;
 }
@@ -5348,12 +5918,17 @@ static __poll_t binder_poll(struct file *filp,
 		return EPOLLERR;
 
 	binder_inner_proc_lock(thread->proc);
+	binder_thread_lock(thread);
 	thread->looper |= BINDER_LOOPER_STATE_POLL;
-	wait_for_proc_work = binder_available_for_proc_work_ilocked(thread);
+	wait_for_proc_work = !thread->transaction_stack &&
+		binder_worklist_empty_ilocked(&thread->todo);
+	binder_thread_unlock(thread);
 
 	binder_inner_proc_unlock(thread->proc);
 
 	poll_wait(filp, &thread->wait, wait);
+	if (wait_for_proc_work)
+		poll_wait(filp, &proc->poll_wait, wait);
 
 	if (binder_has_work(thread, wait_for_proc_work))
 		return EPOLLIN;
@@ -5399,15 +5974,19 @@ static int binder_ioctl_write_read(struct file *filp,
 		}
 	}
 	if (bwr.read_size > 0) {
+		struct binder_wakeup wake;
+
 		ret = binder_thread_read(proc, thread, bwr.read_buffer,
 					 bwr.read_size,
 					 &bwr.read_consumed,
 					 filp->f_flags & O_NONBLOCK);
 		trace_binder_read_done(ret);
+		binder_wakeup_init(&wake);
 		binder_inner_proc_lock(proc);
 		if (!binder_worklist_empty_ilocked(&proc->todo))
-			binder_wakeup_proc_ilocked(proc);
+			binder_wakeup_arm_ilocked(&wake, proc, false);
 		binder_inner_proc_unlock(proc);
+		binder_wakeup_finish(&wake);
 		if (ret < 0) {
 			if (copy_to_user(ubuf, &bwr, sizeof(bwr)))
 				ret = -EFAULT;
@@ -5467,7 +6046,7 @@ static int binder_ioctl_set_ctx_mgr(struct file *filp,
 	new_node->local_strong_refs++;
 	new_node->has_strong_ref = 1;
 	new_node->has_weak_ref = 1;
-	context->binder_context_mgr_node = new_node;
+	rcu_assign_pointer(context->binder_context_mgr_node, new_node);
 	binder_node_unlock(new_node);
 	binder_put_node(new_node);
 out:
@@ -5545,8 +6124,13 @@ static bool binder_txns_pending_ilocked(struct binder_proc *proc)
 		return true;
 
 	for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+		bool pending;
+
 		thread = rb_entry(n, struct binder_thread, rb_node);
-		if (thread->transaction_stack)
+		binder_thread_lock(thread);
+		pending = thread->transaction_stack != NULL;
+		binder_thread_unlock(thread);
+		if (pending)
 			return true;
 	}
 	return false;
@@ -5557,43 +6141,73 @@ static void binder_add_freeze_work(struct binder_proc *proc, bool is_frozen)
 	struct binder_node *prev = NULL;
 	struct rb_node *n;
 	struct binder_ref *ref;
+	struct binder_wakeup wake;
 
+	binder_wakeup_init(&wake);
 	binder_inner_proc_lock(proc);
 	for (n = rb_first(&proc->nodes); n; n = rb_next(n)) {
 		struct binder_node *node;
+		void *token = &wake;
 
 		node = rb_entry(n, struct binder_node, rb_node);
 		binder_inc_node_tmpref_ilocked(node);
 		binder_inner_proc_unlock(proc);
 		if (prev)
 			binder_put_node(prev);
+		for (;;) {
+			bool more = false;
+
+			binder_wakeup_init(&wake);
+			binder_node_lock(node);
+			/*
+			 * Need the node lock to synchronize with new notification
+			 * requests and the inner lock to synchronize with queued
+			 * freeze notifications.  Work is enqueued in batches so
+			 * node->lock can be dropped before waking targets.
+			 */
+			hlist_for_each_entry(ref, &node->refs, node_entry) {
+				struct binder_ref_freeze *freeze = ref->freeze;
+
+				if (!freeze || freeze->scan_token == token)
+					continue;
+				binder_inner_proc_lock(ref->proc);
+				freeze = ref->freeze;
+				if (!freeze) {
+					binder_inner_proc_unlock(ref->proc);
+					continue;
+				}
+				freeze->work.type = BINDER_WORK_FROZEN_BINDER;
+				if (list_empty(&freeze->work.entry)) {
+					if (!binder_wakeup_has_room(&wake)) {
+						binder_inner_proc_unlock(ref->proc);
+						more = true;
+						break;
+					}
+					freeze->scan_token = token;
+					freeze->is_frozen = is_frozen;
+					binder_enqueue_work_ilocked(&freeze->work,
+								    &ref->proc->todo);
+					binder_wakeup_arm_ilocked(&wake, ref->proc, false);
+				} else {
+					if (freeze->sent &&
+					    freeze->is_frozen != is_frozen)
+						freeze->resend = true;
+					freeze->is_frozen = is_frozen;
+				}
+				binder_inner_proc_unlock(ref->proc);
+			}
+			binder_node_unlock(node);
+			binder_wakeup_finish(&wake);
+			if (!more)
+				break;
+		}
 		binder_node_lock(node);
 		hlist_for_each_entry(ref, &node->refs, node_entry) {
-			/*
-			 * Need the node lock to synchronize
-			 * with new notification requests and the
-			 * inner lock to synchronize with queued
-			 * freeze notifications.
-			 */
-			binder_inner_proc_lock(ref->proc);
-			if (!ref->freeze) {
-				binder_inner_proc_unlock(ref->proc);
-				continue;
-			}
-			ref->freeze->work.type = BINDER_WORK_FROZEN_BINDER;
-			if (list_empty(&ref->freeze->work.entry)) {
-				ref->freeze->is_frozen = is_frozen;
-				binder_enqueue_work_ilocked(&ref->freeze->work, &ref->proc->todo);
-				binder_wakeup_proc_ilocked(ref->proc);
-			} else {
-				if (ref->freeze->sent && ref->freeze->is_frozen != is_frozen)
-					ref->freeze->resend = true;
-				ref->freeze->is_frozen = is_frozen;
-			}
-			binder_inner_proc_unlock(ref->proc);
+			if (ref->freeze && ref->freeze->scan_token == token)
+				ref->freeze->scan_token = NULL;
 		}
-		prev = node;
 		binder_node_unlock(node);
+		prev = node;
 		binder_inner_proc_lock(proc);
 		if (proc->is_dead)
 			break;
@@ -5898,8 +6512,11 @@ static long binder_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	}
 	ret = 0;
 err:
-	if (thread)
+	if (thread) {
+		binder_thread_lock(thread);
 		thread->looper_need_return = false;
+		binder_thread_unlock(thread);
+	}
 	wait_event_interruptible(binder_user_error_wait, binder_stop_on_user_error < 2);
 	if (ret && ret != -EINTR)
 		pr_info("%d:%d ioctl %x %lx returned %d\n", proc->pid, current->pid, cmd, arg, ret);
@@ -5995,12 +6612,13 @@ static int binder_open(struct inode *nodp, struct file *filp)
 		return -ENOMEM;
 	proc = &eproc->proc;
 	spin_lock_init(&proc->inner_lock);
-	spin_lock_init(&proc->outer_lock);
+	rwlock_init(&proc->outer_lock);
 	get_task_struct(current->group_leader);
 	proc->tsk = current->group_leader;
 	eproc->cred = get_cred(filp->f_cred);
 	INIT_LIST_HEAD(&proc->todo);
 	init_waitqueue_head(&proc->freeze_wait);
+	init_waitqueue_head(&proc->poll_wait);
 	if (binder_supported_policy(current->policy)) {
 		proc->default_priority.sched_policy = current->policy;
 		proc->default_priority.prio = current->normal_prio;
@@ -6027,6 +6645,7 @@ static int binder_open(struct inode *nodp, struct file *filp)
 	INIT_LIST_HEAD(&proc->delivered_death);
 	INIT_LIST_HEAD(&proc_wrapper(proc)->delivered_freeze);
 	INIT_LIST_HEAD(&proc->waiting_threads);
+	INIT_LIST_HEAD(&proc->releasing_threads);
 	filp->private_data = proc;
 
 	mutex_lock(&binder_procs_lock);
@@ -6093,20 +6712,52 @@ static int binder_flush(struct file *filp, fl_owner_t id)
 
 static void binder_deferred_flush(struct binder_proc *proc)
 {
-	struct rb_node *n;
 	int wake_count = 0;
+	int last_pid = 0;
+	bool have_last = false;
 
-	binder_inner_proc_lock(proc);
-	for (n = rb_first(&proc->threads); n != NULL; n = rb_next(n)) {
-		struct binder_thread *thread = rb_entry(n, struct binder_thread, rb_node);
+	/*
+	 * Set looper_need_return and wake each thread without holding
+	 * proc->inner_lock across wake_up_interruptible().  Threads are keyed by
+	 * their pid in proc->threads, so re-walk the tree after each drop using
+	 * the last pid as the cursor.
+	 */
+	for (;;) {
+		struct rb_node *n;
+		struct binder_thread *thread = NULL;
+		bool wake = false;
 
+		binder_inner_proc_lock(proc);
+		for (n = rb_first(&proc->threads); n != NULL; n = rb_next(n)) {
+			struct binder_thread *t =
+				rb_entry(n, struct binder_thread, rb_node);
+
+			if (have_last && t->pid <= last_pid)
+				continue;
+			thread = t;
+			break;
+		}
+		if (!thread) {
+			binder_inner_proc_unlock(proc);
+			break;
+		}
+		have_last = true;
+		last_pid = thread->pid;
+		binder_thread_lock(thread);
 		thread->looper_need_return = true;
 		if (thread->looper & BINDER_LOOPER_STATE_WAITING) {
-			wake_up_interruptible(&thread->wait);
+			atomic_inc(&thread->tmp_ref);
+			wake = true;
 			wake_count++;
 		}
+		binder_thread_unlock(thread);
+		binder_inner_proc_unlock(proc);
+
+		if (wake) {
+			wake_up_interruptible(&thread->wait);
+			binder_thread_dec_tmpref(thread);
+		}
 	}
-	binder_inner_proc_unlock(proc);
 
 	binder_debug(BINDER_DEBUG_OPEN_CLOSE,
 		     "binder_flush: %d woke %d threads\n", proc->pid,
@@ -6134,6 +6785,7 @@ static int binder_node_release(struct binder_node *node, int refs)
 	struct binder_ref *ref;
 	int death = 0;
 	struct binder_proc *proc = node->proc;
+	struct binder_wakeup wake;
 
 	binder_release_work(proc, &node->async_todo);
 
@@ -6161,34 +6813,73 @@ static int binder_node_release(struct binder_node *node, int refs)
 	hlist_add_head(&node->dead_node, &binder_dead_nodes);
 	spin_unlock(&binder_dead_nodes_lock);
 
-	hlist_for_each_entry(ref, &node->refs, node_entry) {
+	/* node->lock is still held from above. */
+	hlist_for_each_entry(ref, &node->refs, node_entry)
 		refs++;
-		/*
-		 * Need the node lock to synchronize
-		 * with new notification requests and the
-		 * inner lock to synchronize with queued
-		 * death notifications.
-		 */
-		binder_inner_proc_lock(ref->proc);
-		if (!ref->death) {
-			binder_inner_proc_unlock(ref->proc);
-			continue;
+	binder_node_unlock(node);
+
+	{
+		void *token = &wake;
+
+		for (;;) {
+			bool more = false;
+
+			binder_wakeup_init(&wake);
+			binder_node_lock(node);
+			/*
+			 * Need the node lock to synchronize with new
+			 * notification requests and the inner lock to
+			 * synchronize with queued death notifications.
+			 */
+			hlist_for_each_entry(ref, &node->refs, node_entry) {
+				if (ref->death &&
+				    ref->death->scan_token == token)
+					continue;
+				binder_inner_proc_lock(ref->proc);
+				if (!ref->death) {
+					binder_inner_proc_unlock(ref->proc);
+					continue;
+				}
+				/*
+				 * A death notification requested after the
+				 * node was marked dead was already queued and
+				 * woken by its requester; a work item from an
+				 * earlier batch of this call carries @token.
+				 */
+				if (!list_empty(&ref->death->work.entry)) {
+					binder_inner_proc_unlock(ref->proc);
+					continue;
+				}
+				if (!binder_wakeup_has_room(&wake)) {
+					binder_inner_proc_unlock(ref->proc);
+					more = true;
+					break;
+				}
+
+				death++;
+				ref->death->scan_token = token;
+				ref->death->work.type = BINDER_WORK_DEAD_BINDER;
+				binder_enqueue_work_ilocked(&ref->death->work,
+							    &ref->proc->todo);
+				binder_wakeup_arm_ilocked(&wake, ref->proc, false);
+				binder_inner_proc_unlock(ref->proc);
+			}
+			binder_node_unlock(node);
+			binder_wakeup_finish(&wake);
+			if (!more)
+				break;
 		}
-
-		death++;
-
-		BUG_ON(!list_empty(&ref->death->work.entry));
-		ref->death->work.type = BINDER_WORK_DEAD_BINDER;
-		binder_enqueue_work_ilocked(&ref->death->work,
-					    &ref->proc->todo);
-		binder_wakeup_proc_ilocked(ref->proc);
-		binder_inner_proc_unlock(ref->proc);
+		binder_node_lock(node);
+		hlist_for_each_entry(ref, &node->refs, node_entry) {
+			if (ref->death && ref->death->scan_token == token)
+				ref->death->scan_token = NULL;
+		}
+		binder_node_unlock(node);
 	}
 
 	binder_debug(BINDER_DEBUG_DEAD_BINDER,
 		     "node %d now dead, refs %d, death %d\n",
 		     node->debug_id, refs, death);
-	binder_node_unlock(node);
 	binder_put_node(node);
 
 	return refs;
@@ -6210,7 +6901,15 @@ static void binder_deferred_release(struct binder_proc *proc)
 		binder_debug(BINDER_DEBUG_DEAD_BINDER,
 			     "%s: %d context_mgr_node gone\n",
 			     __func__, proc->pid);
-		context->binder_context_mgr_node = NULL;
+		RCU_INIT_POINTER(context->binder_context_mgr_node, NULL);
+		mutex_unlock(&context->context_mgr_node_lock);
+		/*
+		 * RCU readers may still hold the old node pointer (for
+		 * example binder_transaction() resolving handle 0).  Wait
+		 * for them before this proc's nodes can be released below.
+		 */
+		synchronize_rcu();
+		mutex_lock(&context->context_mgr_node_lock);
 	}
 	mutex_unlock(&context->context_mgr_node_lock);
 	binder_inner_proc_lock(proc);
@@ -6260,11 +6959,14 @@ static void binder_deferred_release(struct binder_proc *proc)
 	binder_proc_lock(proc);
 	while ((n = rb_first(&proc->refs_by_desc))) {
 		struct binder_ref *ref;
+		struct binder_wakeup wake;
 
 		ref = rb_entry(n, struct binder_ref, rb_node_desc);
 		outgoing_refs++;
-		binder_cleanup_ref_olocked(ref);
+		binder_wakeup_init(&wake);
+		binder_cleanup_ref_olocked(ref, &wake);
 		binder_proc_unlock(proc);
+		binder_wakeup_finish(&wake);
 		binder_free_ref(ref);
 		binder_proc_lock(proc);
 	}
@@ -6432,6 +7134,7 @@ static void print_binder_thread_ilocked(struct seq_file *m,
 	size_t start_pos = m->count;
 	size_t header_pos;
 
+	binder_thread_lock(thread);
 	seq_printf(m, "  thread %d: l %02x need_return %d tr %d\n",
 			thread->pid, thread->looper,
 			thread->looper_need_return,
@@ -6458,6 +7161,7 @@ static void print_binder_thread_ilocked(struct seq_file *m,
 					  "    pending transaction",
 					  w, hash_ptrs);
 	}
+	binder_thread_unlock(thread);
 	if (!print_always && m->count == header_pos)
 		m->count = start_pos;
 }
@@ -6590,12 +7294,12 @@ static void print_binder_proc(struct seq_file *m, struct binder_proc *proc,
 		binder_put_node(last_node);
 
 	if (print_all) {
-		binder_proc_lock(proc);
+		binder_proc_read_lock(proc);
 		for (n = rb_first(&proc->refs_by_desc); n; n = rb_next(n))
 			print_binder_ref_olocked(m, rb_entry(n,
 							     struct binder_ref,
 							     rb_node_desc));
-		binder_proc_unlock(proc);
+		binder_proc_read_unlock(proc);
 	}
 	binder_alloc_print_allocated(m, &proc->alloc);
 	binder_inner_proc_lock(proc);
@@ -6749,7 +7453,7 @@ static void print_binder_proc_stats(struct seq_file *m,
 	count = 0;
 	strong = 0;
 	weak = 0;
-	binder_proc_lock(proc);
+	binder_proc_read_lock(proc);
 	for (n = rb_first(&proc->refs_by_desc); n; n = rb_next(n)) {
 		struct binder_ref *ref = rb_entry(n, struct binder_ref,
 						  rb_node_desc);
@@ -6757,7 +7461,7 @@ static void print_binder_proc_stats(struct seq_file *m,
 		strong += ref->data.strong;
 		weak += ref->data.weak;
 	}
-	binder_proc_unlock(proc);
+	binder_proc_read_unlock(proc);
 	seq_printf(m, "  refs: %d s %d w %d\n", count, strong, weak);
 
 	count = binder_alloc_get_allocated_count(&proc->alloc);
@@ -6828,10 +7532,28 @@ int binder_state_hashed_show(struct seq_file *m, void *unused)
 int binder_stats_show(struct seq_file *m, void *unused)
 {
 	struct binder_proc *proc;
+	struct binder_stats total;
+	int cpu, i;
+
+	memset(&total, 0, sizeof(total));
+	for_each_possible_cpu(cpu) {
+		struct binder_stats *percpu = per_cpu_ptr(&binder_stats_pcpu, cpu);
+
+		for (i = 0; i < ARRAY_SIZE(total.bc); i++)
+			atomic_add(atomic_read(&percpu->bc[i]), &total.bc[i]);
+		for (i = 0; i < ARRAY_SIZE(total.br); i++)
+			atomic_add(atomic_read(&percpu->br[i]), &total.br[i]);
+		for (i = 0; i < ARRAY_SIZE(total.obj_created); i++) {
+			atomic_add(atomic_read(&percpu->obj_created[i]),
+				   &total.obj_created[i]);
+			atomic_add(atomic_read(&percpu->obj_deleted[i]),
+				   &total.obj_deleted[i]);
+		}
+	}
 
 	seq_puts(m, "binder stats:\n");
 
-	print_binder_stats(m, "", &binder_stats);
+	print_binder_stats(m, "", &total);
 
 	mutex_lock(&binder_procs_lock);
 	hlist_for_each_entry(proc, &binder_procs, proc_node)
@@ -6916,6 +7638,35 @@ int binder_transaction_log_show(struct seq_file *m, void *unused)
 	}
 	return 0;
 }
+
+static int binder_transaction_log_open(struct inode *inode, struct file *file)
+{
+	int ret;
+
+	if (atomic_inc_return(&binder_transaction_log_users) == 1)
+		static_branch_enable(&binder_transaction_log_key);
+	ret = single_open(file, binder_transaction_log_show, inode->i_private);
+	if (ret && atomic_dec_and_test(&binder_transaction_log_users))
+		static_branch_disable(&binder_transaction_log_key);
+	return ret;
+}
+
+static int binder_transaction_log_release(struct inode *inode, struct file *file)
+{
+	int ret = single_release(inode, file);
+
+	if (atomic_dec_and_test(&binder_transaction_log_users))
+		static_branch_disable(&binder_transaction_log_key);
+	return ret;
+}
+
+const struct file_operations binder_transaction_log_fops = {
+	.owner = THIS_MODULE,
+	.open = binder_transaction_log_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = binder_transaction_log_release,
+};
 
 const struct file_operations binder_fops = {
 	.owner = THIS_MODULE,

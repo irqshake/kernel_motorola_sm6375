@@ -9,6 +9,7 @@
 #include <linux/miscdevice.h>
 #include <linux/mutex.h>
 #include <linux/refcount.h>
+#include <linux/rwlock.h>
 #include <linux/stddef.h>
 #include <linux/types.h>
 #include <linux/uidgid.h>
@@ -123,7 +124,7 @@ int binder_transactions_hashed_show(struct seq_file *m, void *unused);
 DEFINE_SHOW_ATTRIBUTE(binder_transactions_hashed);
 
 int binder_transaction_log_show(struct seq_file *m, void *unused);
-DEFINE_SHOW_ATTRIBUTE(binder_transaction_log);
+extern const struct file_operations binder_transaction_log_fops;
 
 struct binder_transaction_log_entry {
 	int debug_id;
@@ -309,6 +310,11 @@ struct binder_ref_death {
 	 */
 	struct binder_work work;
 	binder_uintptr_t cookie;
+	/*
+	 * Transient marker used by binder_node_release() while it drops
+	 * node->lock between wakeup batches.  Protected by node->lock.
+	 */
+	void *scan_token;
 };
 
 struct binder_ref_freeze {
@@ -317,6 +323,11 @@ struct binder_ref_freeze {
 	bool is_frozen:1;
 	bool sent:1;
 	bool resend:1;
+	/*
+	 * Transient marker used by binder_add_freeze_work() while it drops
+	 * node->lock between wakeup batches.  Protected by node->lock.
+	 */
+	void *scan_token;
 };
 
 /**
@@ -408,6 +419,9 @@ enum binder_prio_state {
  *                        (protected by @outer_lock)
  * @waiting_threads:      threads currently waiting for proc work
  *                        (protected by @inner_lock)
+ * @releasing_threads:    threads removed from @threads that are still
+ *                        draining their todo list
+ *                        (protected by @inner_lock)
  * @pid                   PID of group_leader of process
  *                        (invariant after initialized)
  * @tsk                   task_struct for group_leader of process
@@ -472,6 +486,7 @@ struct binder_proc {
 	struct rb_root refs_by_desc;
 	struct rb_root refs_by_node;
 	struct list_head waiting_threads;
+	struct list_head releasing_threads;
 	int pid;
 	struct task_struct *tsk;
 	struct hlist_node deferred_work_node;
@@ -482,6 +497,7 @@ struct binder_proc {
 	bool sync_recv;
 	bool async_recv;
 	wait_queue_head_t freeze_wait;
+	wait_queue_head_t poll_wait;
 
 	struct list_head todo;
 	struct binder_stats stats;
@@ -495,7 +511,7 @@ struct binder_proc {
 	struct binder_alloc alloc;
 	struct binder_context *context;
 	spinlock_t inner_lock;
-	spinlock_t outer_lock;
+	rwlock_t outer_lock;
 	struct dentry *binderfs_entry;
 	bool oneway_spam_detection_enabled;
 };
@@ -556,6 +572,9 @@ struct binder_proc_ext *proc_wrapper(struct binder_proc *proc)
  *                        (only accessed by this thread)
  * @reply_error:          transaction errors reported by target thread
  *                        (protected by @proc->inner_lock)
+ * @releasing_node:       element on proc->releasing_threads while a dead
+ *                        thread is draining its todo list
+ *                        (protected by @proc->inner_lock)
  * @wait:                 wait queue for thread work
  * @stats:                per-thread statistics
  *                        (atomics, no lock needed)
@@ -566,6 +585,8 @@ struct binder_proc_ext *proc_wrapper(struct binder_proc *proc)
  *                        when outstanding transactions are cleaned up
  *                        (protected by @proc->inner_lock)
  * @task:                 struct task_struct for this thread
+ * @lock:                 protects thread-local work state (todo, looper,
+ *                        transaction_stack and error replies)
  * @prio_lock:            protects thread priority fields
  * @prio_next:            saved priority to be restored next
  *                        (protected by @prio_lock)
@@ -579,9 +600,10 @@ struct binder_thread {
 	struct binder_proc *proc;
 	struct rb_node rb_node;
 	struct list_head waiting_thread_node;
+	struct list_head releasing_node;
 	int pid;
-	int looper;              /* only modified by this thread */
-	bool looper_need_return; /* can be written by other thread */
+	int looper;
+	bool looper_need_return;
 	struct binder_transaction *transaction_stack;
 	struct list_head todo;
 	bool process_todo;
@@ -592,6 +614,7 @@ struct binder_thread {
 	atomic_t tmp_ref;
 	bool is_dead;
 	struct task_struct *task;
+	spinlock_t lock;
 	spinlock_t prio_lock;
 	struct binder_priority prio_next;
 	enum binder_prio_state prio_state;
