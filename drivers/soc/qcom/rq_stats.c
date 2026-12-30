@@ -10,7 +10,7 @@
 #include <linux/rq_stats.h>
 
 #define MAX_LONG_SIZE 24
-#define DEFAULT_DEF_TIMER_JIFFIES 5
+#define DEFAULT_DEF_TIMER_MS 20
 
 struct rq_data rq_info;
 struct workqueue_struct *rq_wq;
@@ -97,7 +97,7 @@ static int __init msm_rq_stats_init(void)
 	WARN_ON(!rq_wq);
 	INIT_WORK(&rq_info.def_timer_work, def_work_fn);
 	spin_lock_init(&rq_lock);
-	rq_info.def_timer_jiffies = DEFAULT_DEF_TIMER_JIFFIES;
+	rq_info.def_timer_jiffies = msecs_to_jiffies(DEFAULT_DEF_TIMER_MS);
 	rq_info.def_timer_last_jiffy = 0;
 	ret = init_rq_attribs();
 
