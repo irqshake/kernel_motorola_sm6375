@@ -78,7 +78,7 @@ static LIST_HEAD(qce50_bam_list);
 /* Dummy request data length */
 #define DUMMY_REQ_DATA_LEN 64
 /* Delay timer to expire when in bunch mode */
-#define DELAY_IN_JIFFIES 5
+#define DELAY_IN_MS 20
 /* Index to point the dummy request */
 #define DUMMY_REQ_INDEX			MAX_QCE_BAM_REQ
 
@@ -3055,7 +3055,8 @@ static void qce_multireq_timeout(struct timer_list *data)
 	if (last_seq == 0 ||
 		last_seq != atomic_read(&pce_dev->last_intr_seq)) {
 		atomic_set(&pce_dev->last_intr_seq, last_seq);
-		mod_timer(&(pce_dev->timer), (jiffies + DELAY_IN_JIFFIES));
+		mod_timer(&(pce_dev->timer),
+			  (jiffies + msecs_to_jiffies(DELAY_IN_MS)));
 		return;
 	}
 	/* last bunch mode command time out */
@@ -3071,7 +3072,8 @@ static void qce_multireq_timeout(struct timer_list *data)
 	if (cmpxchg(&pce_dev->owner, QCE_OWNER_NONE, QCE_OWNER_TIMEOUT)
 							!= QCE_OWNER_NONE) {
 		local_irq_restore(flags);
-		mod_timer(&(pce_dev->timer), (jiffies + DELAY_IN_JIFFIES));
+		mod_timer(&(pce_dev->timer),
+			  (jiffies + msecs_to_jiffies(DELAY_IN_MS)));
 		return;
 	}
 
@@ -4658,7 +4660,8 @@ again:
 			atomic_set(&pce_dev->bunch_cmd_seq, 1);
 			atomic_set(&pce_dev->last_intr_seq, 1);
 			mod_timer(&(pce_dev->timer),
-					(jiffies + DELAY_IN_JIFFIES));
+					(jiffies +
+					 msecs_to_jiffies(DELAY_IN_MS)));
 		} else {
 			_qce_set_flag(&pce_sps_data->out_transfer,
 					SPS_IOVEC_FLAG_INT);
@@ -6065,7 +6068,7 @@ void *qce_open(struct platform_device *pdev, int *rc)
 	timer_setup(&(pce_dev->timer), qce_multireq_timeout, 0);
 	//pce_dev->timer.function = qce_multireq_timeout;
 	//pce_dev->timer.data = (unsigned long)pce_dev;
-	pce_dev->timer.expires = jiffies + DELAY_IN_JIFFIES;
+	pce_dev->timer.expires = jiffies + msecs_to_jiffies(DELAY_IN_MS);
 	pce_dev->intr_cadence = 0;
 	pce_dev->dev_no = pcedev_no;
 	pcedev_no++;
