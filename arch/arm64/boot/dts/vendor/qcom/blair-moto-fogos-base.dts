@@ -36,6 +36,11 @@
         /delete-node/ ramoops;
 };
 
+/* adsprpc asks for 3MB chunks; 8MB leaves no headroom and causes -EBUSY */
+&adsp_mem {
+	size = <0x0 0x2000000>;
+};
+
 &tlmm {
 	/delete-node/ nfc;
 };
