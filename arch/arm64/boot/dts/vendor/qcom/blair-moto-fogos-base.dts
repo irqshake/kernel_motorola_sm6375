@@ -41,6 +41,11 @@
 	size = <0x0 0x2000000>;
 };
 
+/* TEE TA allocations (5279 pages) also hit -EBUSY; widen the 48MB pool */
+&qseecom_ta_mem {
+	size = <0x0 0x4000000>;
+};
+
 &tlmm {
 	/delete-node/ nfc;
 };
