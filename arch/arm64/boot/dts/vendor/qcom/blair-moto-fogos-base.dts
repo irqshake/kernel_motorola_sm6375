@@ -36,6 +36,10 @@
         /delete-node/ ramoops;
 };
 
+&adsp_mem {
+	size = <0x0 0x1000000>;
+};
+
 &tlmm {
 	/delete-node/ nfc;
 };
