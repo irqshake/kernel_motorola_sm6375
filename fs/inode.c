@@ -7,9 +7,11 @@
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/backing-dev.h>
+#include <linux/dax.h>
 #include <linux/hash.h>
 #include <linux/swap.h>
 #include <linux/security.h>
+#include <linux/shmem_fs.h>
 #include <linux/cdev.h>
 #include <linux/memblock.h>
 #include <linux/fscrypt.h>
