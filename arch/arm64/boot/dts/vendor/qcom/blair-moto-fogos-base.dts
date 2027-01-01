@@ -36,12 +36,22 @@
         /delete-node/ ramoops;
 };
 
+/*
+ * Critical DMA pools: keep them out of the reusable CMA allocator so
+ * memory pressure cannot migrate/reclaim them and make cma_alloc() fail
+ * with -EBUSY.  Without "reusable" and with "no-map" the reserved-memory
+ * core registers them as dedicated coherent DMA pools instead of CMA.
+ */
 &adsp_mem {
 	size = <0x0 0x1000000>;
+	/delete-property/ reusable;
+	no-map;
 };
 
 &qseecom_ta_mem {
 	size = <0x0 0x4000000>;
+	/delete-property/ reusable;
+	no-map;
 };
 
 &tlmm {
