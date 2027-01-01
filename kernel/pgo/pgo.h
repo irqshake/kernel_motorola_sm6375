@@ -43,11 +43,16 @@
 		 (u64)'R' << 8  |	\
 		 (u64)129)
 
-#define LLVM_INSTR_PROF_RAW_VERSION		5
+#define LLVM_INSTR_PROF_RAW_VERSION		9
 #define LLVM_INSTR_PROF_DATA_ALIGNMENT		8
 #define LLVM_INSTR_PROF_IPVK_FIRST		0
 #define LLVM_INSTR_PROF_IPVK_LAST		1
 #define LLVM_INSTR_PROF_MAX_NUM_VAL_PER_SITE	255
+
+/*
+ * MCDC (__llvm_prf_bits) is not supported, so the bitmap section is always
+ * empty and the bitmap fields in the raw profile header are zero.
+ */
 
 #define LLVM_VARIANT_MASK_IR_PROF	(0x1ULL << 56)
 #define LLVM_VARIANT_MASK_CSIR_PROF	(0x1ULL << 57)
@@ -56,28 +61,39 @@
  * struct llvm_prf_header - represents the raw profile header data structure.
  * @magic: the magic token for the file format.
  * @version: the version of the file format.
+ * @binary_id_size: the size in bytes of the binary id section.
  * @data_size: the number of entries in the profile data section.
  * @padding_bytes_before_counters: the number of padding bytes before the
  *   counters.
- * @counters_size: the size in bytes of the LLVM profile section containing the
- *   counters.
+ * @num_counters: the number of 64-bit entries in the LLVM profile section
+ *   containing the counters.
  * @padding_bytes_after_counters: the number of padding bytes after the
  *   counters.
+ * @num_bitmap_bytes: the size in bytes of the profile bitmap section.
+ * @padding_bytes_after_bitmap_bytes: the number of padding bytes after the
+ *   bitmap section.
  * @names_size: the size in bytes of the LLVM profile section containing the
  *   counters' names.
- * @counters_delta: the beginning of the LLMV profile counters section.
- * @names_delta: the beginning of the LLMV profile names section.
+ * @counters_delta: the address difference between the beginning of the LLVM
+ *   profile counters section and the beginning of the profile data section.
+ * @bitmap_delta: the address difference between the beginning of the LLVM
+ *   profile bitmap section and the beginning of the profile data section.
+ * @names_delta: the beginning of the LLVM profile names section.
  * @value_kind_last: the last profile value kind.
  */
 struct llvm_prf_header {
 	u64 magic;
 	u64 version;
+	u64 binary_id_size;
 	u64 data_size;
 	u64 padding_bytes_before_counters;
-	u64 counters_size;
+	u64 num_counters;
 	u64 padding_bytes_after_counters;
+	u64 num_bitmap_bytes;
+	u64 padding_bytes_after_bitmap_bytes;
 	u64 names_size;
 	u64 counters_delta;
+	u64 bitmap_delta;
 	u64 names_delta;
 	u64 value_kind_last;
 };
@@ -87,19 +103,23 @@ struct llvm_prf_header {
  * @name_ref: the reference to the function's name.
  * @func_hash: the hash value of the function.
  * @counter_ptr: a pointer to the profile counter.
+ * @bitmap_ptr: a pointer to the profile bitmap.
  * @function_ptr: a pointer to the function.
  * @values: the profiling values associated with this function.
  * @num_counters: the number of counters in the function.
  * @num_value_sites: the number of value profile sites.
+ * @num_bitmap_bytes: the number of bitmap bytes for the function.
  */
 struct llvm_prf_data {
 	const u64 name_ref;
 	const u64 func_hash;
 	const void *counter_ptr;
+	const void *bitmap_ptr;
 	const void *function_ptr;
 	void *values;
 	const u32 num_counters;
 	const u16 num_value_sites[LLVM_INSTR_PROF_IPVK_LAST + 1];
+	const u32 num_bitmap_bytes;
 } __aligned(LLVM_INSTR_PROF_DATA_ALIGNMENT);
 
 /**

@@ -34,7 +34,7 @@ struct prf_private_data {
 };
 
 /*
- * Raw profile data format:
+ * Raw profile data format (LLVM raw profile version 9):
  *
  *	- llvm_prf_header
  *	- __llvm_prf_data
@@ -48,6 +48,8 @@ struct prf_private_data {
  *				...
  *			...
  *		...
+ *
+ * MCDC is not supported, so the __llvm_prf_bits section is omitted.
  */
 
 static void prf_fill_header(void **buffer)
@@ -60,12 +62,17 @@ static void prf_fill_header(void **buffer)
 	header->magic = LLVM_INSTR_PROF_RAW_MAGIC_32;
 #endif
 	header->version = LLVM_VARIANT_MASK_IR_PROF | LLVM_INSTR_PROF_RAW_VERSION;
+	header->binary_id_size = 0;
 	header->data_size = prf_data_count();
 	header->padding_bytes_before_counters = 0;
-	header->counters_size = prf_cnts_count();
+	header->num_counters = prf_cnts_count();
 	header->padding_bytes_after_counters = 0;
+	header->num_bitmap_bytes = 0;
+	header->padding_bytes_after_bitmap_bytes = 0;
 	header->names_size = prf_names_count();
-	header->counters_delta = (u64)__llvm_prf_cnts_start;
+	header->counters_delta = (u64)__llvm_prf_cnts_start -
+				 (u64)__llvm_prf_data_start;
+	header->bitmap_delta = 0;
 	header->names_delta = (u64)__llvm_prf_names_start;
 	header->value_kind_last = LLVM_INSTR_PROF_IPVK_LAST;
 
