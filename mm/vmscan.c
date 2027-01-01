@@ -2141,6 +2141,10 @@ static unsigned noinline_for_stack move_folios_to_lru(struct lruvec *lruvec,
  */
 static int current_may_throttle(void)
 {
+	// Vendor Modifications Start
+	if (current->signal->oom_score_adj < 0)
+		return 0;
+	// Vendor Modifications End
 	return !(current->flags & PF_LESS_THROTTLE) ||
 		current->backing_dev_info == NULL ||
 		bdi_write_congested(current->backing_dev_info);
@@ -2637,6 +2641,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	unsigned long ap, fp;
 	enum lru_list lru;
 
+	// Vendor Modifications Start
+	if (mem_cgroup_get_nr_swap_pages(memcg) <= (total_swap_pages >> 6)) {
+		scan_balance = SCAN_FILE;
+		goto out;
+	}
+	// Vendor Modifications End
+
 	/* If we have no swap space, do not bother scanning anon folios. */
 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
 		scan_balance = SCAN_FILE;
@@ -2914,6 +2925,11 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 
 	if (!sc->may_swap)
 		return 0;
+
+	// Vendor Modifications Start
+	if (mem_cgroup_get_nr_swap_pages(memcg) <= (total_swap_pages >> 6))
+		return 0;
+	// Vendor Modifications End
 
 	if (!can_demote(pgdat->node_id, sc) &&
 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
