@@ -267,6 +267,10 @@ static bool swap_sched_async_compress(struct page *page)
 	if (!current_is_kswapd())
 		return false;
 
+	/* kcompress_fifo is SPSC; only kswapd<n>:0 may enqueue */
+	if (current != READ_ONCE(pgdat->kswapd))
+		return false;
+
 	if (!PageAnon(page))
 		return false;
 
