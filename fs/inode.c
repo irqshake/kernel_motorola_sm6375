@@ -555,6 +555,25 @@ void __remove_inode_hash(struct inode *inode)
 }
 EXPORT_SYMBOL(__remove_inode_hash);
 
+/*
+ * A parallel reclaim can race with the filesystem's final truncate and
+ * leave shadow entries behind.  All pages must already be gone here, so
+ * drop any remaining exceptional entries instead of BUGing or leaking
+ * xarray nodes into the freed inode.
+ */
+static void clear_inode_exceptional(struct address_space *mapping)
+{
+	XA_STATE(xas, &mapping->i_pages, 0);
+	void *entry;
+
+	mapping_set_update(&xas, mapping);
+	xas_for_each(&xas, entry, ULONG_MAX) {
+		if (xa_is_value(entry))
+			xas_store(&xas, NULL);
+	}
+	mapping->nrexceptional = 0;
+}
+
 void clear_inode(struct inode *inode)
 {
 	/*
@@ -564,7 +583,8 @@ void clear_inode(struct inode *inode)
 	 */
 	xa_lock_irq(&inode->i_data.i_pages);
 	BUG_ON(inode->i_data.nrpages);
-	BUG_ON(inode->i_data.nrexceptional);
+	if (inode->i_data.nrexceptional)
+		clear_inode_exceptional(&inode->i_data);
 	xa_unlock_irq(&inode->i_data.i_pages);
 	BUG_ON(!list_empty(&inode->i_data.private_list));
 	BUG_ON(!(inode->i_state & I_FREEING));
