@@ -2311,8 +2311,14 @@ static void shrink_active_list(unsigned long nr_to_scan,
 			}
 		}
 
+		// Vendor Modifications Start
+		/*
+		 * mapped_protect: skip the rmap reference scan for pages mapped
+		 * 20 or more times so they are deactivated directly below.
+		 */
 		/* Referenced or rmap lock contention: rotate */
-		if (folio_referenced(folio, 0, sc->target_mem_cgroup,
+		if ((atomic_read(&page->_mapcount) + 1) < 20 &&
+		    folio_referenced(folio, 0, sc->target_mem_cgroup,
 				     &vm_flags) != 0) {
 			/*
 			 * Identify referenced, file-backed active pages and
@@ -2329,6 +2335,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
 				continue;
 			}
 		}
+		// Vendor Modifications End
 
 		ClearPageActive(page);	/* we are de-activating */
 		SetPageWorkingset(page);
@@ -2474,6 +2481,14 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 
 	trace_android_vh_tune_inactive_ratio(&inactive_ratio, is_file_lru(inactive_lru));
 
+	// Vendor Modifications Start
+	/* moto_mm: clamp inactive ratio for file LRU and keep anon LRU at 1 */
+	if (is_file_lru(inactive_lru))
+		inactive_ratio = min(2UL, inactive_ratio);
+	else
+		inactive_ratio = 1;
+	// Vendor Modifications End
+
 	return inactive * inactive_ratio < active;
 }
 
@@ -2618,6 +2633,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	}
 
 	trace_android_vh_tune_swappiness(&swappiness);
+	// Vendor Modifications Start
+	/* zram_opt: favor swapping in kswapd, stay conservative in direct reclaim */
+	if (current_is_kswapd())
+		swappiness = 160;
+	else
+		swappiness = 60;
+	// Vendor Modifications End
 	/*
 	 * Global reclaim will swap to prevent OOM even with no
 	 * swappiness, but memcg users want to use this knob to
