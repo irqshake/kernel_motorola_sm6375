@@ -14,6 +14,11 @@ LDFLAGS_vmlinux	:=--no-undefined -X
 CPPFLAGS_vmlinux.lds = -DTEXT_OFFSET=$(TEXT_OFFSET)
 GZFLAGS		:=-9
 
+ifeq ($(CONFIG_ARCH_BLAIR),y)
+KBUILD_CFLAGS += -march=armv8.2-a -mtune=cortex-a55
+KBUILD_AFLAGS += -march=armv8.2-a
+endif
+
 ifeq ($(CONFIG_RELOCATABLE), y)
 # Pass --no-apply-dynamic-relocs to restore pre-binutils-2.27 behaviour
 # for relative relocs, since this leads to better Image compression
