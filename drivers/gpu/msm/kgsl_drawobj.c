@@ -246,7 +246,6 @@ static void trace_syncpoint_timeline_fence(struct kgsl_drawobj_sync *syncobj,
 	struct dma_fence_array *array = to_dma_fence_array(f);
 	struct dma_fence **fences = &f;
 	u32 num_fences = 1;
-	int i;
 
 	if (array) {
 		num_fences = array->num_fences;
@@ -387,7 +386,6 @@ void kgsl_drawobj_destroy(struct kgsl_drawobj *drawobj)
 static bool drawobj_sync_fence_func(void *priv)
 {
 	struct kgsl_drawobj_sync_event *event = priv;
-	struct event_fence_info *info = event->priv;
 
 	/*
 	 * Only call kgsl_drawobj_put() if it's not marked for cancellation
@@ -505,7 +503,7 @@ static int drawobj_add_sync_fence(struct kgsl_device *device,
 	struct kgsl_cmd_syncpoint_fence sync;
 	struct kgsl_drawobj *drawobj = DRAWOBJ(syncobj);
 	struct kgsl_drawobj_sync_event *event;
-	unsigned int id, i;
+	unsigned int id;
 
 	if (copy_struct_from_user(&sync, sizeof(sync), data, datasize))
 		return -EFAULT;

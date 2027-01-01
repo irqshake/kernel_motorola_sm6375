@@ -77,20 +77,26 @@
  * LZ4_stream_t - an LZ4 stream.  Incomplete: lib/lz4 owns the layout.
  * Allocate LZ4_MEM_COMPRESS bytes and cast, do not sizeof().
  */
+#ifndef LZ4_H_2983827168210
 typedef union LZ4_stream_u LZ4_stream_t;
+#endif
 
 /*
  * LZ4_streamHC_t - an LZ4HC stream.  Incomplete: lib/lz4 owns the layout.
  * Allocate lz4hc_mem_compress(level) bytes and cast, do not sizeof().
  */
+#ifndef LZ4_HC_H_19834876238432
 typedef union LZ4_streamHC_u LZ4_streamHC_t;
+#endif
 
 /*
  * LZ4_streamDecode_t - an LZ4 stream during decompression.  Incomplete:
  * lib/lz4 owns the layout.  Allocate LZ4_MEM_DECOMPRESS bytes and cast, do
  * not sizeof().  Init with LZ4_setStreamDecode() (or zero it) before use.
  */
+#ifndef LZ4_H_2983827168210
 typedef union LZ4_streamDecode_u LZ4_streamDecode_t;
+#endif
 
 /*-************************************************************************
  *	SIZE OF STATE

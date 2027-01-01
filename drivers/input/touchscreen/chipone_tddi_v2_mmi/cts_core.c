@@ -2039,8 +2039,6 @@ int cts_start_device_esdrecover(struct cts_device *cts_dev)
 
 int cts_stop_device_esdrecover(struct cts_device *cts_dev)
 {
-    struct chipone_ts_data *cts_data =
-        container_of(cts_dev, struct chipone_ts_data, cts_dev);
     int ret;
 
     cts_info("Stop device...");

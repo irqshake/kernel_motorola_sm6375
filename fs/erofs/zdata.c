@@ -937,7 +937,8 @@ static int z_erofs_read_fragment(struct super_block *sb, struct folio *folio,
 
 	buf.mapping = packed_inode->i_mapping;
 	for (; cur < end; cur += cnt, pos += cnt) {
-		cnt = min(end - cur, sb->s_blocksize - erofs_blkoff(sb, pos));
+		cnt = min_t(u64, end - cur,
+			    sb->s_blocksize - erofs_blkoff(sb, pos));
 		src = erofs_bread(&buf, pos, EROFS_KMAP);
 		if (IS_ERR(src)) {
 			erofs_put_metabuf(&buf);
@@ -983,9 +984,11 @@ static int z_erofs_scan_folio(struct z_erofs_decompress_frontend *f,
 			tight = false;
 		} else if (map->m_flags & EROFS_MAP_FRAGMENT) {
 			erofs_off_t fpos = offset + cur - map->m_la;
+			unsigned int len =
+				min_t(u64, map->m_llen - fpos, end - cur);
 
 			err = z_erofs_read_fragment(inode->i_sb, folio, cur,
-					cur + min(map->m_llen - fpos, end - cur),
+					cur + len,
 					EROFS_I(inode)->z_fragmentoff + fpos);
 			if (err)
 				break;

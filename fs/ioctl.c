@@ -629,11 +629,10 @@ static int ioctl_getfsuuid(struct file *file, void __user *argp)
 static int ioctl_get_fs_sysfs_path(struct file *file, void __user *argp)
 {
 	struct super_block *sb = file_inode(file)->i_sb;
+	struct fs_sysfs_path u = {};
 
 	if (!strlen(sb->s_sysfs_name))
 		return -ENOIOCTLCMD;
-
-	struct fs_sysfs_path u = {};
 
 	u.len = scnprintf(u.name, sizeof(u.name), "%s/%s", sb->s_type->name, sb->s_sysfs_name);
 

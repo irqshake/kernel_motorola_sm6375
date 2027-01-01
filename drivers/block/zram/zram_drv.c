@@ -482,7 +482,6 @@ static ssize_t idle_store(struct device *dev,
 
 out_unlock:
 	up_read(&zram->dev_lock);
-out:
 	return rv;
 }
 
@@ -3065,7 +3064,6 @@ static int zram_rw_page(struct block_device *bdev, sector_t sector,
 	bv.bv_offset = 0;
 
 	ret = zram_bvec_rw(zram, &bv, index, offset, op, NULL);
-out:
 	/*
 	 * If I/O fails, just return error(ie, non-zero) without
 	 * calling page_endio.
