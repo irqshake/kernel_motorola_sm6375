@@ -2604,6 +2604,17 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	}
 }
 
+// Vendor Modifications Start
+/*
+ * zram_opt: use 160 swappiness for kswapd background reclaim and 60 for
+ * direct reclaim.
+ */
+static int vendor_zram_swappiness(void)
+{
+	return current_is_kswapd() ? 160 : 60;
+}
+// Vendor Modifications End
+
 /*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.  The relative value of each set of LRU lists is determined
@@ -2634,11 +2645,7 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 
 	trace_android_vh_tune_swappiness(&swappiness);
 	// Vendor Modifications Start
-	/* zram_opt: favor swapping in kswapd, stay conservative in direct reclaim */
-	if (current_is_kswapd())
-		swappiness = 160;
-	else
-		swappiness = 60;
+	swappiness = vendor_zram_swappiness();
 	// Vendor Modifications End
 	/*
 	 * Global reclaim will swap to prevent OOM even with no
@@ -2912,7 +2919,9 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
 		return 0;
 
-	return mem_cgroup_swappiness(memcg);
+	// Vendor Modifications Start
+	return vendor_zram_swappiness();
+	// Vendor Modifications End
 }
 
 static int get_nr_gens(struct lruvec *lruvec, int type)
