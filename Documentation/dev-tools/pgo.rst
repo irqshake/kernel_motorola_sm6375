@@ -127,3 +127,34 @@ using the result to optimize the kernel:
    .. code-block:: sh
 
       $ make LLVM=1 KCFLAGS=-fprofile-use=vmlinux.profdata ...
+
+
+Context-sensitive PGO
+=====================
+
+Clang's context-sensitive PGO (CSPGO) uses a base PGO profile and collects a
+second, post-inline profile. It requires three builds with an identical kernel
+configuration apart from the PGO options. Use a clean output tree for each
+stage.
+
+1) Build and run the kernel with ``CONFIG_PGO_CLANG=y`` and
+   ``CONFIG_PGO_CLANG_CS=n``. Collect the raw profile from
+   ``/sys/kernel/debug/pgo/profraw`` and convert it:
+
+      $ llvm-profdata merge --output=base.profdata base.profraw
+
+2) Build with both ``CONFIG_PGO_CLANG=y`` and ``CONFIG_PGO_CLANG_CS=y``.
+   This switches the instrumentation flag from ``-fprofile-generate`` to
+   ``-fcs-profile-generate``. Pass the base profile through KCFLAGS:
+
+      $ make LLVM=1 KCFLAGS=-fprofile-use=$PWD/base.profdata ...
+
+   Run the workload, collect the new raw profile as ``cs.profraw``, and merge it
+   with the base profile:
+
+      $ llvm-profdata merge --output=cs.profdata cs.profraw base.profdata
+
+3) Build the final kernel from a clean output tree with both
+   ``CONFIG_PGO_CLANG=n`` and ``CONFIG_PGO_CLANG_CS=n``:
+
+      $ make LLVM=1 KCFLAGS=-fprofile-use=$PWD/cs.profdata ...

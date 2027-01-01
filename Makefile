@@ -674,7 +674,11 @@ endif # KBUILD_EXTMOD
 # Defaults to vmlinux, but the arch makefile usually adds further targets
 all: vmlinux
 
+ifeq ($(CONFIG_PGO_CLANG_CS),y)
+CFLAGS_PGO_CLANG := -fcs-profile-generate
+else
 CFLAGS_PGO_CLANG := -fprofile-generate
+endif
 export CFLAGS_PGO_CLANG
 
 CFLAGS_GCOV	:= -fprofile-arcs -ftest-coverage \

@@ -62,6 +62,9 @@ static void prf_fill_header(void **buffer)
 	header->magic = LLVM_INSTR_PROF_RAW_MAGIC_32;
 #endif
 	header->version = LLVM_VARIANT_MASK_IR_PROF | LLVM_INSTR_PROF_RAW_VERSION;
+#ifdef CONFIG_PGO_CLANG_CS
+	header->version |= LLVM_VARIANT_MASK_CSIR_PROF;
+#endif
 	header->binary_id_size = 0;
 	header->data_size = prf_data_count();
 	header->padding_bytes_before_counters = 0;

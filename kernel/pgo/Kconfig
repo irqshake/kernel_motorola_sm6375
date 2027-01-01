@@ -34,4 +34,19 @@ config PGO_CLANG
 	  Debugfs support is built automatically when this option is enabled,
 	  but the debugfs filesystem has to be mounted to access profiling data.
 
+config PGO_CLANG_CS
+	bool "Enable clang's context-sensitive PGO profiling"
+	depends on PGO_CLANG
+	help
+	  Build with -fcs-profile-generate instead of -fprofile-generate to
+	  collect a context-sensitive PGO profile. This is the second profiling
+	  pass and should be combined with a base profile passed through
+	  KCFLAGS=-fprofile-use=...
+
+	  The context-sensitive raw profile must be merged with the base profile
+	  using llvm-profdata, and the merged profile is used for the final
+	  -fprofile-use build.
+
+	  If unsure, say N.
+
 endmenu
