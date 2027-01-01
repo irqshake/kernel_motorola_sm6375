@@ -18,14 +18,15 @@ Configure the kernel with:
 
 .. code-block:: make
 
-   CONFIG_DEBUG_FS=y
    CONFIG_PGO_CLANG=y
 
 Note that profiling requires Clang 18.x, which emits LLVM raw profile format
 version 9. Kernels compiled with profiling flags will be significantly larger
 and run slower.
 
-Profiling data will only become accessible once debugfs has been mounted:
+Debugfs support is built automatically when profiling is enabled, even if
+``CONFIG_DEBUG_FS`` is disabled. Profiling data will only become accessible
+once debugfs has been mounted:
 
 .. code-block:: sh
 

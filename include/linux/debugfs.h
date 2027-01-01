@@ -63,7 +63,7 @@ static const struct file_operations __fops = {				\
 
 typedef struct vfsmount *(*debugfs_automount_t)(struct dentry *, void *);
 
-#if defined(CONFIG_DEBUG_FS)
+#if defined(CONFIG_DEBUG_FS) || defined(PGO_DEBUGFS)
 
 struct dentry *debugfs_lookup(const char *name, struct dentry *parent);
 
