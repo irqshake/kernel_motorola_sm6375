@@ -21,7 +21,8 @@ Configure the kernel with:
    CONFIG_DEBUG_FS=y
    CONFIG_PGO_CLANG=y
 
-Note that kernels compiled with profiling flags will be significantly larger
+Note that profiling requires Clang 18.x, which emits LLVM raw profile format
+version 9. Kernels compiled with profiling flags will be significantly larger
 and run slower.
 
 Profiling data will only become accessible once debugfs has been mounted:
@@ -76,8 +77,8 @@ The PGO kernel support creates the following files in debugfs:
 ``/sys/kernel/debug/pgo/reset``
 	Global reset file: resets all coverage data to zero when written to.
 
-``/sys/kernel/debug/profraw``
-	The raw PGO data that must be processed with ``llvm_profdata``.
+``/sys/kernel/debug/pgo/profraw``
+	The raw PGO data that must be processed with ``llvm-profdata``.
 
 
 Workflow
