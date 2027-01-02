@@ -2141,6 +2141,10 @@ static unsigned noinline_for_stack move_folios_to_lru(struct lruvec *lruvec,
  */
 static int current_may_throttle(void)
 {
+	// Vendor Modifications Start
+	if (current->signal->oom_score_adj < 0)
+		return 0;
+	// Vendor Modifications End
 	return !(current->flags & PF_LESS_THROTTLE) ||
 		current->backing_dev_info == NULL ||
 		bdi_write_congested(current->backing_dev_info);
@@ -2311,8 +2315,14 @@ static void shrink_active_list(unsigned long nr_to_scan,
 			}
 		}
 
+		// Vendor Modifications Start
+		/*
+		 * mapped_protect: skip the rmap reference scan for pages mapped
+		 * 20 or more times so they are deactivated directly below.
+		 */
 		/* Referenced or rmap lock contention: rotate */
-		if (folio_referenced(folio, 0, sc->target_mem_cgroup,
+		if ((atomic_read(&page->_mapcount) + 1) < 20 &&
+		    folio_referenced(folio, 0, sc->target_mem_cgroup,
 				     &vm_flags) != 0) {
 			/*
 			 * Identify referenced, file-backed active pages and
@@ -2329,6 +2339,7 @@ static void shrink_active_list(unsigned long nr_to_scan,
 				continue;
 			}
 		}
+		// Vendor Modifications End
 
 		ClearPageActive(page);	/* we are de-activating */
 		SetPageWorkingset(page);
@@ -2474,6 +2485,14 @@ static bool inactive_is_low(struct lruvec *lruvec, enum lru_list inactive_lru)
 
 	trace_android_vh_tune_inactive_ratio(&inactive_ratio, is_file_lru(inactive_lru));
 
+	// Vendor Modifications Start
+	/* moto_mm: clamp inactive ratio for file LRU and keep anon LRU at 1 */
+	if (is_file_lru(inactive_lru))
+		inactive_ratio = min(2UL, inactive_ratio);
+	else
+		inactive_ratio = 1;
+	// Vendor Modifications End
+
 	return inactive * inactive_ratio < active;
 }
 
@@ -2589,6 +2608,17 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	}
 }
 
+// Vendor Modifications Start
+/*
+ * zram_opt: use 160 swappiness for kswapd background reclaim and 60 for
+ * direct reclaim.
+ */
+static int vendor_zram_swappiness(void)
+{
+	return current_is_kswapd() ? 160 : 60;
+}
+// Vendor Modifications End
+
 /*
  * Determine how aggressively the anon and file LRU lists should be
  * scanned.  The relative value of each set of LRU lists is determined
@@ -2611,6 +2641,13 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	unsigned long ap, fp;
 	enum lru_list lru;
 
+	// Vendor Modifications Start
+	if (mem_cgroup_get_nr_swap_pages(memcg) <= (total_swap_pages >> 6)) {
+		scan_balance = SCAN_FILE;
+		goto out;
+	}
+	// Vendor Modifications End
+
 	/* If we have no swap space, do not bother scanning anon folios. */
 	if (!sc->may_swap || !can_reclaim_anon_pages(memcg, pgdat->node_id, sc)) {
 		scan_balance = SCAN_FILE;
@@ -2618,6 +2655,9 @@ static void get_scan_count(struct lruvec *lruvec, struct scan_control *sc,
 	}
 
 	trace_android_vh_tune_swappiness(&swappiness);
+	// Vendor Modifications Start
+	swappiness = vendor_zram_swappiness();
+	// Vendor Modifications End
 	/*
 	 * Global reclaim will swap to prevent OOM even with no
 	 * swappiness, but memcg users want to use this knob to
@@ -2886,11 +2926,18 @@ static int get_swappiness(struct lruvec *lruvec, struct scan_control *sc)
 	if (!sc->may_swap)
 		return 0;
 
+	// Vendor Modifications Start
+	if (mem_cgroup_get_nr_swap_pages(memcg) <= (total_swap_pages >> 6))
+		return 0;
+	// Vendor Modifications End
+
 	if (!can_demote(pgdat->node_id, sc) &&
 	    mem_cgroup_get_nr_swap_pages(memcg) < MIN_LRU_BATCH)
 		return 0;
 
-	return mem_cgroup_swappiness(memcg);
+	// Vendor Modifications Start
+	return vendor_zram_swappiness();
+	// Vendor Modifications End
 }
 
 static int get_nr_gens(struct lruvec *lruvec, int type)

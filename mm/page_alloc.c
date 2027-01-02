@@ -4358,9 +4358,11 @@ retry:
 	 */
 	if (!page && !drained) {
 		unreserve_highatomic_pageblock(ac, false);
-		drain_all_pages(NULL);
+		// Vendor Modifications Start
+		/* pcppages_opt: bypass drain_all_pages() to avoid cross-CPU stalls */
 		drained = true;
 		goto retry;
+		// Vendor Modifications End
 	}
 out:
 	psi_memstall_leave(&pflags);
