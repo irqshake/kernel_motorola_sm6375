@@ -218,9 +218,9 @@ static void filemap_unaccount_folio(struct address_space *mapping,
 	if (folio_test_swapbacked(folio)) {
 		__lruvec_stat_mod_folio(folio, NR_SHMEM, -nr);
 		if (folio_test_pmd_mappable(folio))
-			__lruvec_stat_mod_folio(folio, NR_SHMEM_THPS, -nr);
+			__lruvec_stat_mod_folio(folio, NR_SHMEM_THPS, -1);
 	} else if (folio_test_pmd_mappable(folio)) {
-		__lruvec_stat_mod_folio(folio, NR_FILE_THPS, -nr);
+		__lruvec_stat_mod_folio(folio, NR_FILE_THPS, -1);
 		filemap_nr_thps_dec(mapping);
 	}
 
@@ -971,7 +971,7 @@ noinline int __filemap_add_folio(struct address_space *mapping,
 			__lruvec_stat_mod_folio(folio, NR_FILE_PAGES, nr);
 			if (folio_test_pmd_mappable(folio))
 				__lruvec_stat_mod_folio(folio,
-						NR_FILE_THPS, nr);
+						NR_FILE_THPS, 1);
 		}
 unlock:
 		xas_unlock_irq(&xas);
